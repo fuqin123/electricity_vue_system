@@ -1282,6 +1282,43 @@ class DashboardCumulativeTests(TestCase):
         self.assertEqual(e["cumulativeCovered"], [1, 1, 2])
         self.assertEqual(d["totals"]["kwh"], 50.0)
 
+    def test_日产量按生产日06到次日06汇总(self):
+        """v1.8.7：生产日 09-24 = 09-24 06:00 → 09-25 06:00，不是自然日 00:00—24:00。
+
+        PLC 的 stat_date/stat_hour 是时钟时间；旧实现按 stat_date 直接 SUM，
+        导致少算次日 0—5 点、多算当天 0—5 点，与能源口径对不上。
+        """
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=self.DAY, stat_hour=8, standard_cases=Decimal("100")
+        )
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=self.DAY + timedelta(days=1), stat_hour=2,
+            standard_cases=Decimal("30"),
+        )
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=self.DAY, stat_hour=2, standard_cases=Decimal("999")
+        )
+        vals, unit = ranges._production_day_series([self.line], [self.DAY])
+        self.assertEqual(unit, "标箱")
+        self.assertEqual(vals, [130.0], "应含次日 0—5 点，不含当天 0—5 点")
+
+        # 月末跨月：10-01 02:00 属于 09-30 生产日，应计入 9 月
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=datetime(2026, 9, 30).date(), stat_hour=8,
+            standard_cases=Decimal("50"),
+        )
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=datetime(2026, 10, 1).date(), stat_hour=2,
+            standard_cases=Decimal("7"),
+        )
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=datetime(2026, 10, 1).date(), stat_hour=8,
+            standard_cases=Decimal("11"),
+        )
+        mvals, munit = ranges._production_month_series([self.line], ["2026-09"])
+        self.assertEqual(munit, "标箱")
+        self.assertEqual(mvals, [1186.0], "9 月应含 10-01 0—5 点，不含 10-01 06 点后")
+
     def test_产量未接入时单耗与费用一律为null(self):
         m = self.meter("E-A1-01", EnergyType.ELECTRIC)
         self.usage(m, 8, "10")

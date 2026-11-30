@@ -211,16 +211,30 @@ def _production_hour_series(
 def _production_day_series(
     lines: list[ProductionLine], days: list[date_cls]
 ) -> tuple[list[float | None], str]:
+    """按**生产日**（06:00—次日 06:00）汇总标箱产量。
+
+    ⚠ v1.8.7：PLC 的 `stat_date/stat_hour` 是**时钟**日期小时，生产日 11-25
+      实际包含 11-25 06:00—11-26 05:00。旧实现直接按 `stat_date=11-25` 求和，
+      等于按自然日 00:00—24:00 统计 —— 少算了次日 0—5 点、又多算了当天 0—5 点，
+      与能源的生产日口径对不上。这里按小时归属生产日后再累加。
+    """
     if not lines or not days:
         return [None for _ in days], "标箱"
+    wanted = set(days)
+    # 生产日 d 的小时落在 d 和 d+1 两个时钟日期上
+    stat_dates = sorted({d for day in days for d in (day, day + timedelta(days=1))})
     rows = (
-        ProductionCaseHourly.objects.filter(line__in=lines, stat_date__in=days)
-        .values("stat_date")
+        ProductionCaseHourly.objects.filter(line__in=lines, stat_date__in=stat_dates)
+        .values("stat_date", "stat_hour")
         .annotate(t=Sum("standard_cases"))
     )
-    got = {r["stat_date"]: r["t"] for r in rows}
-    if got:
-        return [_round(got[d]) if d in got else None for d in days], "标箱"
+    by_day: dict[date_cls, Decimal] = {}
+    for r in rows:
+        prod_day = B.production_day(datetime.combine(r["stat_date"], time(r["stat_hour"])))
+        if prod_day in wanted and r["t"] is not None:
+            by_day[prod_day] = by_day.get(prod_day, Decimal(0)) + Decimal(r["t"])
+    if by_day:
+        return [_round(by_day.get(d)) if d in by_day else None for d in days], "标箱"
     return _output_day_series(lines, days), "瓶"
 
 
@@ -230,12 +244,20 @@ def _production_month_series(
     if not lines or not keys:
         return [None for _ in keys], "标箱"
     wanted = set(keys)
-    rows = ProductionCaseHourly.objects.filter(line__in=lines).values_list(
-        "stat_date", "standard_cases"
+    starts = [datetime.strptime(k + "-01", "%Y-%m-%d").date() for k in keys]
+    first = min(starts)
+    last = max(starts)
+    # 生产月末的 0—5 点落在下个月 1 日，所以窗口要跨越到下月初
+    next_month = date_cls(
+        last.year + (1 if last.month == 12 else 0), 1 if last.month == 12 else last.month + 1, 1
     )
+    rows = ProductionCaseHourly.objects.filter(
+        line__in=lines, stat_date__gte=first, stat_date__lt=next_month + timedelta(days=1)
+    ).values_list("stat_date", "stat_hour", "standard_cases")
     by_month: dict[str, Decimal] = {}
-    for stat_date, value in rows:
-        key = stat_date.strftime("%Y-%m")
+    for stat_date, stat_hour, value in rows:
+        prod_day = B.production_day(datetime.combine(stat_date, time(stat_hour)))
+        key = prod_day.strftime("%Y-%m")
         if key in wanted and value is not None:
             by_month[key] = by_month.get(key, Decimal(0)) + Decimal(value)
     if by_month:
@@ -1269,15 +1291,22 @@ def _production_year_series(
     if not lines or not years:
         return [None for _ in years], "标箱"
     wanted = {int(y) for y in years}
+    # 生产年最后一天的 0—5 点落在次年 1 月 1 日：补上这些时钟日期，
+    # 再按「小时所属生产日」归年（与 `_production_day_series` 同一口径）。
+    q = Q(stat_date__year__in=wanted) | Q(
+        stat_date__in=[date_cls(y + 1, 1, 1) for y in wanted]
+    )
     rows = (
-        ProductionCaseHourly.objects.filter(line__in=lines, stat_date__year__in=wanted)
-        .values("stat_date")
-        .annotate(t=Sum("standard_cases"))
+        ProductionCaseHourly.objects.filter(line__in=lines)
+        .filter(q)
+        .values_list("stat_date", "stat_hour", "standard_cases")
     )
     by_year: dict[int, Decimal] = {}
-    for r in rows:
-        y = r["stat_date"].year
-        by_year[y] = by_year.get(y, Decimal(0)) + Decimal(r["t"])
+    for stat_date, stat_hour, value in rows:
+        prod_day = B.production_day(datetime.combine(stat_date, time(stat_hour)))
+        y = prod_day.year
+        if y in wanted and value is not None:
+            by_year[y] = by_year.get(y, Decimal(0)) + Decimal(value)
     if by_year:
         return [_round(by_year.get(int(y))) if int(y) in by_year else None for y in years], "标箱"
     out: list[float | None] = []
