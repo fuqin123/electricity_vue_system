@@ -697,7 +697,6 @@ export function usageQuickSpans(): { label: string; hours: number; gran: UsageGr
   return [
     { label: '近 6 小时', hours: 6, gran: 'hour' },
     { label: '今日', hours: 0, gran: 'hour' },
-    { label: '近 3 日', hours: 72, gran: 'hour' },
     { label: '近 7 日', hours: 168, gran: 'day' },
     { label: '近 30 日', hours: 720, gran: 'day' }
   ];

@@ -364,7 +364,7 @@ export const energyApi = {
   async getDashboard(params: {
     from?: string;
     to?: string;
-    granularity?: 'hour' | 'day';
+    granularity?: 'hour' | 'day' | 'month' | 'year';
     line?: string;
   } = {}): Promise<DashboardResult> {
     if (!useApi('energy.dashboard')) {
@@ -1329,7 +1329,7 @@ export interface DashboardPeriodTotals {
 export interface DashboardResult {
   from: string;
   to: string;
-  granularity: 'hour' | 'day';
+  granularity: 'hour' | 'day' | 'month' | 'year';
   line?: string | null;
   labels: string[];
   bucketCount: number;

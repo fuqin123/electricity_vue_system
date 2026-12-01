@@ -545,6 +545,14 @@ def _period_keys(dim: str, start: date_cls, end: date_cls, now: datetime) -> lis
             d += timedelta(days=1)
         return out
 
+    # 年：从起始年枚举到当前生产日所在年
+    if dim == PeriodSummary.DIM_YEAR:
+        y = start.year
+        while y <= end.year and y <= current.year:
+            out.append((str(y), str(y)))
+            y += 1
+        return out
+
     # 月：从起始月枚举到当前生产日所在月
     y, m = start.year, start.month
     while (y, m) <= (end.year, end.month) and (y, m) <= (current.year, current.month):
@@ -1386,7 +1394,7 @@ def dashboard_range(
         缺项**不按 0 计入** —— 那会产出一个偏小的、看起来完全正常的费用。
     """
     now = now or datetime.now()
-    granularity = granularity if granularity in ("hour", "day") else "hour"
+    granularity = granularity if granularity in ("hour", "day", "month", "year") else "hour"
     start, end = start_at.date(), end_at.date()
     # 日粒度按生产日归集：结束时刻正好落在 06:00 时，06:00 属于**下一个**
     # 生产日，而查询区间 [start_at, end_at) 并不包含它，所以要回退一瞬。
@@ -1395,6 +1403,8 @@ def dashboard_range(
     lines = _lines_scope(line_code)
     meters = _line_meters(lines[0]) if (line_code and lines) else _workshop_meters()
     per_line = line_code is not None
+    scope = S.SCOPE_LINE if (per_line and lines) else S.SCOPE_WORKSHOP
+    line_obj = lines[0] if (per_line and lines) else None
 
     if granularity == "hour":
         buckets = _hour_labels(start, end, now, start_at=start_at, end_at=end_at)
@@ -1409,17 +1419,15 @@ def dashboard_range(
         else:
             water_vals = _utility_hour_series(EnergyType.WATER, buckets, start, end)
             steam_vals = _utility_hour_series(EnergyType.STEAM, buckets, start, end)
-    else:
+    elif granularity == "day":
         days = _day_list(start_day, end_day, now)
         labels = [d.strftime("%m-%d") for d in days]
         keys = [(d.strftime("%Y-%m-%d"), d.strftime("%m-%d")) for d in days]
         # v1.8.6：与「本月累计」卡片、大屏同源，读日汇总的 partial 值，
         # 不再用「24 小时全可信才算数」的严格口径 —— 否则刚清库/缺一个点位时
         # 电力累计和单耗整条曲线都是空的（用户看到的就是「没有曲线」）。
-        scope = S.SCOPE_LINE if (per_line and lines) else S.SCOPE_WORKSHOP
         day_rows = S.period_rows(
-            S.DIM_DAY, scope, lines[0] if (per_line and lines) else None,
-            [k for k, _label in keys], now=now,
+            S.DIM_DAY, scope, line_obj, [k for k, _label in keys], now=now,
         )
         kwh_vals = [
             round_kwh(day_rows[k].kwh) if (day_rows.get(k) and day_rows[k].kwh is not None) else None
@@ -1432,6 +1440,30 @@ def dashboard_range(
         else:
             water_vals = _utility_series(EnergyType.WATER, PeriodSummary.DIM_DAY, start_day, end_day, now, keys)
             steam_vals = _utility_series(EnergyType.STEAM, PeriodSummary.DIM_DAY, start_day, end_day, now, keys)
+        start, end = start_day, end_day
+    else:
+        # v1.8.7：月 / 年粒度 —— 每个桶就是一个月 / 一年的累计，不再是 365 根日柱。
+        dim = PeriodSummary.DIM_MONTH if granularity == "month" else PeriodSummary.DIM_YEAR
+        period_keys = _period_keys(dim, start_day, end_day, now)
+        labels = [lab for _k, lab in period_keys]
+        pkeys = [k for k, _ in period_keys]
+        period_rows = S.period_rows(dim, scope, line_obj, pkeys, now=now)
+        kwh_vals = [
+            round_kwh(period_rows[k].kwh)
+            if (period_rows.get(k) and period_rows[k].kwh is not None)
+            else None
+            for k in pkeys
+        ]
+        if dim == PeriodSummary.DIM_MONTH:
+            out_vals, prod_unit = _production_month_series(lines, pkeys)
+        else:
+            out_vals, prod_unit = _production_year_series(lines, pkeys)
+        if per_line:
+            water_vals = [None for _ in pkeys]
+            steam_vals = [None for _ in pkeys]
+        else:
+            water_vals = _utility_series(EnergyType.WATER, dim, start_day, end_day, now, period_keys)
+            steam_vals = _utility_series(EnergyType.STEAM, dim, start_day, end_day, now, period_keys)
         start, end = start_day, end_day
 
     cp = cost.load_params()

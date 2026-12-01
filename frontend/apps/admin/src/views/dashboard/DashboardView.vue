@@ -65,24 +65,43 @@ function yearStart(now: Date): Date {
   return new Date(d.getFullYear(), 0, 1, 6, 0, 0, 0);
 }
 
-function defaultRange(): [string, string] {
+type DashGran = 'day' | 'month' | 'year';
+
+/** 各粒度的默认区间（v1.8.7）：日=本月、月=本年、年=近 5 年 */
+function rangeFor(gran: DashGran): [string, string] {
   const now = new Date();
-  return [fmt(monthStart(now)), fmt(now)];
+  let from: Date;
+  if (gran === 'day') from = monthStart(now);
+  else if (gran === 'month') from = yearStart(now);
+  else from = new Date(now.getFullYear() - 4, 0, 1, 6, 0, 0, 0);
+  return [fmt(from), fmt(now)];
 }
 
-const range = ref<[string, string]>(defaultRange());
+const granularity = ref<DashGran>('day');
+const range = ref<[string, string]>(rangeFor('day'));
 const loading = ref(true);
 const dash = ref<DashboardResult | null>(null);
 const overview = ref<AdminOverview | null>(null);
 
-const QUICK: { label: string; from: (now: Date) => Date }[] = [
-  { label: '本月', from: monthStart },
-  { label: '本年', from: yearStart }
+const QUICK: { label: string; gran: DashGran }[] = [
+  { label: '本月', gran: 'day' },
+  { label: '本年', gran: 'month' },
+  { label: '近5年', gran: 'year' }
 ];
 
+const GRAN_LABEL: Record<DashGran, string> = { day: '按日', month: '按月', year: '按年' };
+const BUCKET_LABEL: Record<DashGran, string> = { day: '个生产日', month: '个月', year: '年' };
+
 function applyQuick(q: (typeof QUICK)[number]) {
-  const now = new Date();
-  range.value = [fmt(q.from(now)), fmt(now)];
+  granularity.value = q.gran;
+  range.value = rangeFor(q.gran);
+  void load();
+}
+
+/** 粒度切换：换成该粒度的默认区间（年 = 近 5 年，避免只剩一根柱子） */
+function onGranularityChange(g: DashGran) {
+  granularity.value = g;
+  range.value = rangeFor(g);
   void load();
 }
 
@@ -95,7 +114,7 @@ async function load() {
   try {
     // 两个请求互不依赖，并发出去；看板卡片与图表因此永远同一时刻出数
     const [d, o] = await Promise.all([
-      energyApi.getDashboard({ from: range.value[0], to: range.value[1], granularity: 'day' }),
+      energyApi.getDashboard({ from: range.value[0], to: range.value[1], granularity: granularity.value }),
       adminApi.getOverview()
     ]);
     dash.value = d;
@@ -267,12 +286,18 @@ const costNote = computed(() => {
           :clearable="false"
           style="width: 380px"
         />
+        <span class="query__label">统计粒度</span>
+        <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
+          <el-radio-button value="day">日</el-radio-button>
+          <el-radio-button value="month">月</el-radio-button>
+          <el-radio-button value="year">年</el-radio-button>
+        </el-radio-group>
         <el-button-group>
           <el-button v-for="q in QUICK" :key="q.label" size="small" @click="applyQuick(q)">{{ q.label }}</el-button>
         </el-button-group>
         <el-button type="primary" size="small" :loading="loading" @click="load">查询</el-button>
         <span class="query__hint">
-          {{ dash ? `${dash.from} 至 ${dash.to} · 按日 · ${dash.bucketCount} 个生产日` : '加载中…' }}
+          {{ dash ? `${dash.from} 至 ${dash.to} · ${GRAN_LABEL[granularity]} · ${dash.bucketCount} ${BUCKET_LABEL[granularity]}` : '加载中…' }}
         </span>
       </div>
     </el-card>

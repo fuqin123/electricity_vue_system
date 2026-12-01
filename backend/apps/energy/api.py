@@ -1225,7 +1225,7 @@ def dashboard(request: HttpRequest) -> JsonResponse:
     参数：
       from / to      **精确到小时**：`YYYY-MM-DD HH`（也兼容纯日期）
                      缺省为「当前生产日 06:00 → 当前整点」
-      granularity    hour | day（默认 hour；day 时按生产日累加）
+      granularity    hour | day | month | year（默认 hour；day 按生产日，month/year 按生产月/年累计）
       line           可选，如 W103。给定后水/汽序列一律 null ——
                      车间只有总表，**不存在线别的水/汽**，界面据此禁用勾选，
                      而不是画一条全零线（零会被读成「这条线没用过水」）
@@ -1242,8 +1242,8 @@ def dashboard(request: HttpRequest) -> JsonResponse:
         return json_err(str(exc))
 
     granularity = request.GET.get("granularity", "hour")
-    if granularity not in ("hour", "day"):
-        return json_err(f"granularity 取值必须是 hour / day，收到 {granularity}")
+    if granularity not in ("hour", "day", "month", "year"):
+        return json_err(f"granularity 取值必须是 hour / day / month / year，收到 {granularity}")
 
     line_code = request.GET.get("line")
     if line_code and not ProductionLine.objects.filter(line_code=line_code.upper()).exists():

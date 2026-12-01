@@ -73,8 +73,7 @@ watch(gatewayId, (g) => {
 
 const QUICK = [
   { label: '近 6 小时', hours: 6 },
-  { label: '今日', hours: 0 },
-  { label: '近 3 日', hours: 72 }
+  { label: '今日', hours: 0 }
 ];
 
 function applyQuick(hours: number) {

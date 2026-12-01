@@ -68,8 +68,7 @@ watch(deviceId, async (id) => {
 
 const QUICK = [
   { label: '近 6 小时', hours: 6 },
-  { label: '近 24 小时', hours: 24 },
-  { label: '近 3 日', hours: 72 }
+  { label: '近 24 小时', hours: 24 }
 ];
 
 function applyQuick(hours: number) {

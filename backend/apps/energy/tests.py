@@ -1319,6 +1319,29 @@ class DashboardCumulativeTests(TestCase):
         self.assertEqual(munit, "标箱")
         self.assertEqual(mvals, [1186.0], "9 月应含 10-01 0—5 点，不含 10-01 06 点后")
 
+    def test_月与年粒度按周期累计而不是365天(self):
+        """v1.8.7：数据中心选「月 / 年」时按生产月 / 生产年出桶，不再拉 365 根日柱。"""
+        m = self.meter("E-A1-01", EnergyType.ELECTRIC)
+        self.usage(m, 8, "10")
+
+        month = ranges.dashboard_range(
+            datetime(2026, 9, 1, 6), datetime(2026, 9, 24, 10),
+            granularity="month", now=self.NOW,
+        )
+        self.assertEqual(month["granularity"], "month")
+        self.assertEqual(month["labels"], ["2026-09"])
+        self.assertEqual(month["energies"]["electric"]["values"], [10.0])
+        self.assertEqual(month["bucketCount"], 1)
+
+        year = ranges.dashboard_range(
+            datetime(2026, 1, 1, 6), datetime(2026, 9, 24, 10),
+            granularity="year", now=self.NOW,
+        )
+        self.assertEqual(year["granularity"], "year")
+        self.assertEqual(year["labels"], ["2026"])
+        self.assertEqual(year["energies"]["electric"]["values"], [10.0])
+        self.assertEqual(year["bucketCount"], 1)
+
     def test_产量未接入时单耗与费用一律为null(self):
         m = self.meter("E-A1-01", EnergyType.ELECTRIC)
         self.usage(m, 8, "10")

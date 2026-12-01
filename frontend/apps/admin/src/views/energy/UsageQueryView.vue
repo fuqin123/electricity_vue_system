@@ -90,7 +90,6 @@ function anchorDayStart(): Date {
 const QUICK: { label: string; from: () => Date; gran: Granularity }[] = [
   { label: '近 6 小时', from: () => new Date(closedHour().getTime() - 6 * 3600000), gran: 'hour' },
   { label: '本生产日', from: () => anchorDayStart(), gran: 'hour' },
-  { label: '近 3 日', from: () => new Date(closedHour().getTime() - 72 * 3600000), gran: 'hour' },
   { label: '近 30 日', from: () => new Date(closedHour().getTime() - 720 * 3600000), gran: 'day' },
   { label: '近 12 个月', from: () => new Date(closedHour().getTime() - 24 * 366 * 3600000), gran: 'month' }
 ];
