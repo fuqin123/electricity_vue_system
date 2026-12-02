@@ -69,6 +69,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '汽计量', desc: '车间蒸汽总表数据（需带温压补偿）' }
       },
       {
+        path: 'energy/unit',
+        name: 'energy-unit',
+        component: () => import('@/views/energy/UnitConsumptionView.vue'),
+        meta: { title: '单耗分析', desc: '水 / 汽单耗（kg/箱）；水单耗已扣成本水' }
+      },
+      {
         path: 'energy/report',
         name: 'energy-report',
         component: () => import('@/views/energy/ReportView.vue'),

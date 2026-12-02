@@ -31,6 +31,8 @@ energy_urlpatterns = [
     path("dashboard", api.dashboard, name="energy-dashboard"),
     # 成本水日用量与水利用率（v1.8.8）：对外接口每日 11:30 采集昨日数据
     path("cost-water", api.cost_water, name="energy-cost-water"),
+    # 水 / 汽单耗（kg/箱，v1.8.8）：水单耗已扣成本水
+    path("unit-consumption", api.unit_consumption, name="energy-unit-consumption"),
     path("production", api.production, name="energy-production"),
     # 视频监控配置（大屏启动时读取；不含 RTSP 账号信息）
     path("video-config", api.energy_video_config, name="energy-video-config"),

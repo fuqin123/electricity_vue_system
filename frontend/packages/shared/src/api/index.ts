@@ -418,6 +418,43 @@ export const energyApi = {
     });
   },
 
+  /** 水 / 汽单耗（kg/箱，v1.8.8）：水单耗已扣成本水；只支持日 / 月 */
+  async getUnitConsumption(params: {
+    energy?: 'water' | 'steam';
+    granularity?: 'day' | 'month';
+    from?: string;
+    to?: string;
+  } = {}): Promise<UnitConsumptionResult> {
+    if (!useApi('energy.unitConsumption')) {
+      return delay(
+        {
+          energy: params.energy ?? 'water',
+          granularity: params.granularity ?? 'day',
+          from: params.from ?? '',
+          to: params.to ?? '',
+          unit: 'kg/箱',
+          productionUnit: '标箱',
+          labels: [],
+          usageT: [],
+          costWaterT: [],
+          outputCases: [],
+          unitKg: [],
+          cumulativeUnitKg: [],
+          totalUnitKg: null
+        },
+        120
+      );
+    }
+    return request<UnitConsumptionResult>('/api/energy/unit-consumption', {
+      params: {
+        energy: params.energy,
+        granularity: params.granularity,
+        from: params.from,
+        to: params.to
+      }
+    });
+  },
+
   /** 小时用量明细（可导出 / 复核），支持时间范围与分页 */
   async getHourlyRange(params: {
     from: string;
@@ -1390,6 +1427,28 @@ export interface CostWaterResult {
   rows: CostWaterRow[];
   /** 最近一个有成本水数据的日期（三张卡用）；全无 → null */
   latest: CostWaterRow | null;
+}
+
+/** 水 / 汽单耗（v1.8.8）：water 已扣成本水，单位 kg/箱 */
+export interface UnitConsumptionResult {
+  energy: 'water' | 'steam';
+  granularity: 'day' | 'month';
+  from: string;
+  to: string;
+  unit: string;
+  productionUnit: string;
+  labels: string[];
+  /** 生产日 / 生产月的总用水（汽）量 t */
+  usageT: (number | null)[];
+  /** 成本水用量 t；汽或未采集为 null */
+  costWaterT: (number | null)[];
+  /** 标箱产量 */
+  outputCases: (number | null)[];
+  /** 每桶单耗 kg/箱 */
+  unitKg: (number | null)[];
+  /** 累计单耗 kg/箱 */
+  cumulativeUnitKg: (number | null)[];
+  totalUnitKg: number | null;
 }
 
 /** 仪表原始读数（energy_raw）—— 累计值本身，不是用量 */

@@ -1294,6 +1294,44 @@ def cost_water(request: HttpRequest) -> JsonResponse:
 
 
 @require_GET
+def unit_consumption(request: HttpRequest) -> JsonResponse:
+    """水 / 汽单耗（kg/箱，v1.8.8）。
+
+    参数：
+      energy       water | steam（默认 water）
+      granularity  day | month（默认 day；成本水只有日数据，故不提供小时）
+      from / to    `YYYY-MM-DD`，按**生产日**解释；缺省为当月（day）/ 本年（month）
+
+    水单耗 = (总用水量 − 成本水用量) × 1000 ÷ 标箱产量；
+    成本水缺失的日期单耗为 null，不用总用水量硬算。
+    """
+    energy = request.GET.get("energy", "water")
+    if energy not in ("water", "steam"):
+        return json_err(f"energy 取值必须是 water / steam，收到 {energy}")
+    granularity = request.GET.get("granularity", "day")
+    if granularity not in ("day", "month"):
+        return json_err(f"granularity 取值必须是 day / month，收到 {granularity}")
+
+    now = datetime.now()
+    today = B.production_day(now)
+    default_start = today.replace(day=1) if granularity == "day" else today.replace(month=1, day=1)
+    try:
+        start = parse_date(request.GET["from"]) if request.GET.get("from") else default_start
+        end = parse_date(request.GET["to"]) if request.GET.get("to") else today
+    except (ValueError, TypeError):
+        return json_err("日期格式必须是 YYYY-MM-DD")
+    if start is None or end is None:
+        return json_err("日期格式必须是 YYYY-MM-DD")
+    if end < start:
+        start, end = end, start
+    if (end - start).days > 366:
+        start = end - timedelta(days=366)
+    return json_ok(
+        ranges.unit_consumption_range(energy, granularity, start, end, now=now)
+    )
+
+
+@require_GET
 def admin_params(request: HttpRequest) -> JsonResponse:
     """系统参数列表（成本单价 / 箱规 / 标准变动费用等）。
 

@@ -31,6 +31,7 @@ from decimal import Decimal
 from django.db.models import Q, Sum
 
 from ..models import (
+    CostWaterDaily,
     EnergyHourly,
     EnergyMeter,
     EnergyType,
@@ -652,7 +653,18 @@ def _utility_series(
         for k, _lab in keys:
             row = rows.get(k)
             val = getattr(row, field) if row is not None else None
-            out.append(float(val) if val is not None else None)
+            if val is not None:
+                out.append(float(val))
+                continue
+            # 汇总行缺失（刚清库 / 当天还没跑汇总）时退回小时真值，
+            # 否则单耗页会显示「有水单耗却没有总用水量」（v1.8.8）。
+            day = datetime.strptime(k, "%Y-%m-%d").date()
+            agg = EnergyHourly.objects.filter(
+                B.hour_q(B.day_start(day), B.day_end(day)),
+                meter__in=meters,
+                quality__in=EnergyHourly.SUMMABLE,
+            ).aggregate(t=Sum("consumption"))
+            out.append(float(agg["t"]) if agg["t"] is not None else None)
         return out
 
     out: list[float | None] = []
@@ -1324,6 +1336,135 @@ def _production_year_series(
     return out, "瓶"
 
 
+def _cumulative_kg(
+    usage_t: list[float | None],
+    cost_t: list[float | None],
+    output_cases: list[float | None],
+    energy: str,
+) -> list[float | None]:
+    """累计单耗（kg/箱）：只累加「用量 + 成本水 + 产量」都齐全的桶。
+
+    早期没有成本水的日期不参与累计，但不会把后面有数的日期一起置空 ——
+    否则成本水刚上线时整条水单耗曲线都是空的（v1.8.8）。
+    """
+    acc_net = 0.0
+    acc_out = 0.0
+    out: list[float | None] = []
+    for u, c, o in zip(usage_t, cost_t, output_cases):
+        if u is None or o is None:
+            out.append(None)
+            continue
+        net = u if energy == "steam" else (None if c is None else u - c)
+        if net is None:
+            out.append(None)
+            continue
+        acc_net += net
+        acc_out += o
+        out.append(round(acc_net * 1000 / acc_out, 3) if acc_out > 0 else None)
+    return out
+
+
+def _kg_per_case(
+    usage_t: float | None, cost_t: float | None, output_cases: float | None, energy: str
+) -> float | None:
+    """kg/箱：用量(t) × 1000 ÷ 标箱产量；水要先扣成本水。"""
+    if usage_t is None or output_cases is None or output_cases <= 0:
+        return None
+    net = usage_t
+    if energy == "water":
+        if cost_t is None:
+            return None
+        net = usage_t - cost_t
+    return round(net * 1000 / output_cases, 3)
+
+
+def unit_consumption_range(
+    energy: str,
+    granularity: str,
+    start_day: date_cls,
+    end_day: date_cls,
+    now: datetime | None = None,
+) -> dict:
+    """水 / 汽单耗（kg/箱）按生产日 / 生产月返回（v1.8.8）。
+
+    口径：
+      · 汽单耗 = 用汽量(t) × 1000 ÷ 标箱产量；
+      · 水单耗 = (总用水量(t) − 成本水用量(t)) × 1000 ÷ 标箱产量；
+      · 成本水当天缺失时，该天单耗为 None（不拿总用水量硬算）；
+      · 区间累计单耗 = 累计净用量 × 1000 ÷ 累计产量，累计前缀缺成本水则为 None。
+    """
+    now = now or datetime.now()
+    energy = str(energy).lower()
+    if energy not in ("water", "steam"):
+        raise ValueError("energy 只能是 water / steam")
+    if granularity not in ("day", "month"):
+        raise ValueError("granularity 只能是 day / month")
+    kind = EnergyType.WATER if energy == "water" else EnergyType.STEAM
+
+    lines = _workshop_production_lines(None)
+    if granularity == "day":
+        days = _day_list(start_day, end_day, now)
+        labels = [d.strftime("%Y-%m-%d") for d in days]
+        keys = [(d.strftime("%Y-%m-%d"), d.strftime("%m-%d")) for d in days]
+        usage = _utility_series(
+            kind, PeriodSummary.DIM_DAY, start_day, end_day, now, keys
+        )
+        output, out_unit = _production_day_series(lines, days)
+        cost_vals: list[float | None] = [None for _ in days]
+        if energy == "water" and days:
+            rows = CostWaterDaily.objects.filter(
+                stat_date__gte=days[0], stat_date__lte=days[-1]
+            )
+            by_day = {r.stat_date: float(r.total_water_usage) for r in rows}
+            cost_vals = [by_day.get(d) for d in days]
+    else:
+        period_keys = _period_keys(PeriodSummary.DIM_MONTH, start_day, end_day, now)
+        labels = [lab for _k, lab in period_keys]
+        pkeys = [k for k, _ in period_keys]
+        usage = _utility_series(
+            kind, PeriodSummary.DIM_MONTH, start_day, end_day, now, period_keys
+        )
+        output, out_unit = _production_month_series(lines, pkeys)
+        cost_vals = [None for _ in pkeys]
+        if energy == "water" and pkeys:
+            first = datetime.strptime(pkeys[0] + "-01", "%Y-%m-%d").date()
+            last = datetime.strptime(pkeys[-1] + "-01", "%Y-%m-%d").date()
+            next_month = date_cls(
+                last.year + (1 if last.month == 12 else 0),
+                1 if last.month == 12 else last.month + 1,
+                1,
+            )
+            by_month: dict[str, float] = {}
+            for r in CostWaterDaily.objects.filter(
+                stat_date__gte=first, stat_date__lt=next_month
+            ):
+                key = r.stat_date.strftime("%Y-%m")
+                by_month[key] = by_month.get(key, 0.0) + float(r.total_water_usage)
+            cost_vals = [by_month.get(k) for k in pkeys]
+
+    units = [
+        _kg_per_case(u, c, o, energy)
+        for u, c, o in zip(usage, cost_vals, output)
+    ]
+    cum_units = _cumulative_kg(usage, cost_vals, output, energy)
+
+    return {
+        "energy": energy,
+        "granularity": granularity,
+        "from": start_day.isoformat(),
+        "to": end_day.isoformat(),
+        "unit": "kg/箱",
+        "productionUnit": out_unit,
+        "labels": labels,
+        "usageT": usage,
+        "costWaterT": cost_vals,
+        "outputCases": output,
+        "unitKg": units,
+        "cumulativeUnitKg": cum_units,
+        "totalUnitKg": cum_units[-1] if cum_units else None,
+    }
+
+
 def _period_totals(dim: str, now: datetime) -> dict:
     """车间本月 / 本年累计（能源 + 产量）。
 
@@ -1419,6 +1560,8 @@ def dashboard_range(
         else:
             water_vals = _utility_hour_series(EnergyType.WATER, buckets, start, end)
             steam_vals = _utility_hour_series(EnergyType.STEAM, buckets, start, end)
+        # 成本水只有日数据，不能摊到小时；水单耗在小时粒度上无法扣减 → null
+        water_cost_vals = [None for _ in buckets]
     elif granularity == "day":
         days = _day_list(start_day, end_day, now)
         labels = [d.strftime("%m-%d") for d in days]
@@ -1440,6 +1583,13 @@ def dashboard_range(
         else:
             water_vals = _utility_series(EnergyType.WATER, PeriodSummary.DIM_DAY, start_day, end_day, now, keys)
             steam_vals = _utility_series(EnergyType.STEAM, PeriodSummary.DIM_DAY, start_day, end_day, now, keys)
+        water_cost_vals = [None for _ in days]
+        if not per_line and days:
+            by_day = {
+                r.stat_date: float(r.total_water_usage)
+                for r in CostWaterDaily.objects.filter(stat_date__gte=days[0], stat_date__lte=days[-1])
+            }
+            water_cost_vals = [by_day.get(d) for d in days]
         start, end = start_day, end_day
     else:
         # v1.8.7：月 / 年粒度 —— 每个桶就是一个月 / 一年的累计，不再是 365 根日柱。
@@ -1464,27 +1614,55 @@ def dashboard_range(
         else:
             water_vals = _utility_series(EnergyType.WATER, dim, start_day, end_day, now, period_keys)
             steam_vals = _utility_series(EnergyType.STEAM, dim, start_day, end_day, now, period_keys)
+        water_cost_vals = [None for _ in pkeys]
+        if not per_line and pkeys:
+            if dim == PeriodSummary.DIM_MONTH:
+                first = datetime.strptime(pkeys[0] + "-01", "%Y-%m-%d").date()
+                last = datetime.strptime(pkeys[-1] + "-01", "%Y-%m-%d").date()
+                next_month = date_cls(
+                    last.year + (1 if last.month == 12 else 0),
+                    1 if last.month == 12 else last.month + 1,
+                    1,
+                )
+                by_month: dict[str, float] = {}
+                for r in CostWaterDaily.objects.filter(stat_date__gte=first, stat_date__lt=next_month):
+                    key = r.stat_date.strftime("%Y-%m")
+                    by_month[key] = by_month.get(key, 0.0) + float(r.total_water_usage)
+                water_cost_vals = [by_month.get(k) for k in pkeys]
+            else:
+                by_year: dict[int, float] = {}
+                for r in CostWaterDaily.objects.filter(
+                    stat_date__year__in={int(k) for k in pkeys}
+                ):
+                    by_year[r.stat_date.year] = by_year.get(r.stat_date.year, 0.0) + float(r.total_water_usage)
+                water_cost_vals = [by_year.get(int(k)) for k in pkeys]
         start, end = start_day, end_day
 
     cp = cost.load_params()
     prod_real = any(v is not None for v in out_vals)
     cum_out, _out_covers = _cumulative(out_vals) if prod_real else ([None] * len(labels), [0] * len(labels))
 
-    def block(values: list[float | None], unit: str) -> dict:
+    def block(values: list[float | None], unit: str, unit_cum: list[float | None] | None = None) -> dict:
         cum, covers = _cumulative(values)
+        unit_vals = unit_cum if unit_cum is not None else _unit_series(cum, cum_out, 1000.0)
         return {
             "unit": unit,
             "values": values,
             "cumulative": cum,
             "cumulativeCovered": covers,
             "outputCumulative": cum_out,
-            "unitCumulative": _unit_series(cum, cum_out, 1000.0),
+            "unitCumulative": unit_vals,
             "perLineAvailable": not per_line if unit == "t" else True,
         }
 
+    # v1.8.8：水单耗先扣成本水再算 kg/箱；缺成本水的日期不参与累计
+    water_unit_cum = None
+    if not per_line:
+        water_unit_cum = _cumulative_kg(water_vals, water_cost_vals, out_vals, "water")
+
     energies = {
         "electric": block(kwh_vals, "kWh"),
-        "water": block(water_vals, "t"),
+        "water": block(water_vals, "t", water_unit_cum),
         "steam": block(steam_vals, "t"),
     }
 

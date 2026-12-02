@@ -187,7 +187,13 @@ const prodUnit = computed(() => dash.value?.productionUnit ?? '标箱');
 const outWanUnit = computed(() => `万${prodUnit.value}`);
 const outWan = (arr: (number | null)[]) =>
   arr.map((v) => (v === null || v === undefined ? null : +(v / 1e4).toFixed(3)));
-const unitUseLabel = (usageUnit: string) => `${usageUnit}/千${prodUnit.value === '标箱' ? '箱' : '瓶'}`;
+/**
+ * 单耗轴单位（v1.8.8）：
+ *   · 电：kWh/千箱（数值口径未变）；
+ *   · 水 / 汽：kg/箱 —— 后端返回的已经是「t / 千箱」，数值上等于 kg/箱，
+ *     水还已扣成本水，这里只负责把标签改对。
+ */
+const unitUseLabel = (usageUnit: string) => (usageUnit === 'kWh' ? 'kWh/千箱' : 'kg/箱');
 
 const electricOption = computed(() => {
   const d = dash.value;

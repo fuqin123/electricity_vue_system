@@ -5035,6 +5035,7 @@ class CostWaterTests(TestCase):
             code="GW-CW", name="成本水测试网关", kind=EnergyGateway.KIND_MODBUS,
             host="127.0.0.1", port=1,
         )
+        cls.prod_line = ProductionLine.objects.create(line_code="CW-L1", line_name="成本水测试线")
         cls.meter = EnergyMeter.objects.create(
             code="TB-W-CW", name="车间总水表", energy_type=etype(EnergyType.WATER),
             scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
@@ -5044,6 +5045,13 @@ class CostWaterTests(TestCase):
             EnergyHourly.objects.create(
                 meter=cls.meter, line=cls.ws, energy_type=cls.meter.energy_type,
                 stat_date=cls.DAY, stat_hour=h,
+                consumption=Decimal("100"), quality=EnergyHourly.Q_OK,
+            )
+        # 生产日还要包含次日 0—5 点（06:00—次日 06:00），否则单耗页只有 18 小时
+        for h in range(6):
+            EnergyHourly.objects.create(
+                meter=cls.meter, line=cls.ws, energy_type=cls.meter.energy_type,
+                stat_date=cls.DAY + timedelta(days=1), stat_hour=h,
                 consumption=Decimal("100"), quality=EnergyHourly.Q_OK,
             )
 
@@ -5090,6 +5098,42 @@ class CostWaterTests(TestCase):
             stat_date=datetime(2026, 12, 1).date(), total_water_usage=Decimal("2956.394")
         )
         self.assertFalse(cost_water_service.if_due(due))
+
+    def test_水单耗扣成本水并按kg每箱计算(self):
+        """v1.8.8：水单耗 = (总用水量 − 成本水) × 1000 ÷ 标箱。"""
+        ProductionCaseHourly.objects.create(
+            line=self.prod_line, stat_date=self.DAY, stat_hour=8, standard_cases=Decimal("1000")
+        )
+        payload = self._payload()
+        payload["data"]["total_water_usage"] = 400
+        cost_water_service.store_payload(payload)
+
+        data = ranges.unit_consumption_range(EnergyType.WATER, "day", self.DAY, self.DAY)
+        self.assertEqual(data["usageT"], [2400.0])
+        self.assertEqual(data["costWaterT"], [400.0])
+        self.assertEqual(data["outputCases"], [1000.0])
+        self.assertEqual(data["unitKg"], [2000.0])
+        self.assertEqual(data["totalUnitKg"], 2000.0)
+
+        client = Client()
+        res = client.get(
+            "/api/energy/unit-consumption",
+            {"energy": "water", "granularity": "day", "from": "2026-12-01", "to": "2026-12-01"},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["unitKg"], [2000.0])
+        self.assertEqual(body["unit"], "kg/箱")
+
+    def test_成本水缺失时水单耗为null(self):
+        ProductionCaseHourly.objects.create(
+            line=self.prod_line, stat_date=self.DAY, stat_hour=8, standard_cases=Decimal("1000")
+        )
+        data = ranges.unit_consumption_range(EnergyType.WATER, "day", self.DAY, self.DAY)
+        self.assertEqual(data["usageT"], [2400.0])
+        self.assertIsNone(data["costWaterT"][0])
+        self.assertIsNone(data["unitKg"][0], "成本水没采到不能拿总用水量硬算")
+        self.assertIsNone(data["totalUnitKg"])
 
     def test_总用水为0时利用率为null不补0(self):
         EnergyHourly.objects.filter(meter=self.meter).delete()

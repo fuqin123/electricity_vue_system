@@ -17,13 +17,13 @@
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { energyApi, energyModel, int, type CostWaterResult, type PageQuery, type PageResult } from '@eep/shared';
+import { energyApi, int, type CostWaterResult, type PageQuery, type PageResult } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
-import { closedHourText, defaultRangeFor, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
+import { closedHourText, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
 import { costWaterOption } from '@/utils/charts';
 import { notImplemented } from '@/utils/pending';
 
@@ -37,9 +37,7 @@ const {
   data,
   load,
   rows,
-  outputs,
   outputUnit,
-  unitValues,
   unitName,
   showUsage,
   showOutput,
@@ -62,7 +60,11 @@ const {
 
 const router = useRouter();
 const isSteam = computed(() => props.energy === 'steam');
-const QUICK = usageQuickSpans();
+// v1.8.8：水 / 汽用量页只看小时用量；单耗统一到「单耗分析」页（kg/箱，水扣成本水）
+granularity.value = 'hour';
+showOutput.value = false;
+showUnit.value = false;
+const QUICK = usageQuickSpans().filter((q) => q.gran === 'hour');
 
 /* ── 成本水利用率（v1.8.8，仅水页面）───────────────────
  * 成本水来自外部接口，只有每日一个数；因此这里固定日粒度，
@@ -114,6 +116,8 @@ function switchMode(v: 'usage' | 'cost') {
     range.value = costMonthRange();
     void loadCostWater();
   } else {
+    // 用量页固定小时粒度：回到本生产日，避免把成本水的整月区间带过来查 720 个小时
+    range.value = [usageQuickStart(0), closedHourText()];
     void load();
   }
 }
@@ -137,12 +141,6 @@ function applyQuick(hours: number, gran: 'hour' | 'day' | 'month') {
 }
 
 /** 粒度切换：先套用该粒度的默认区间（日=当月、月=近12个月），再查询 */
-function onGranularityChange(g: 'hour' | 'day' | 'month') {
-  granularity.value = g;
-  range.value = defaultRangeFor(g);
-  void load();
-}
-
 /** 区间合计（t） */
 const totalT = computed(() => {
   const t = data.value?.totals;
@@ -224,12 +222,6 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
           style="width: 380px"
         />
         <template v-if="!costMode">
-          <span class="query__label">粒度</span>
-          <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
-            <el-radio-button value="hour">小时</el-radio-button>
-            <el-radio-button value="day">日</el-radio-button>
-            <el-radio-button value="month">月</el-radio-button>
-          </el-radio-group>
           <!-- 三级联动：车间 → 用能类型 → 计量点（v1.5.2） -->
           <span class="query__label">车间</span>
           <el-select
@@ -272,10 +264,6 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
             <el-option v-for="n in g.items" :key="n.value" :label="n.label" :value="n.value" />
           </el-option-group>
         </el-select>
-        <span class="query__label">显示</span>
-        <el-checkbox v-model="showUsage" size="small" @change="load">用量</el-checkbox>
-        <el-checkbox v-model="showOutput" size="small" @change="load">产量</el-checkbox>
-        <el-checkbox v-model="showUnit" size="small" @change="load">单耗</el-checkbox>
         <el-button-group>
           <el-button v-for="q in QUICK" :key="q.label" size="small" @click="applyQuick(q.hours, q.gran)">
             {{ q.label }}
@@ -348,29 +336,6 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         :color="missingBuckets > 0 ? '#bd7e00' : '#2a814b'"
         :loading="loading"
         foot="缺数显示 --，不补 0"
-      />
-      <StatCard
-        label="区间产量"
-        :value="outputs.some((v) => v !== null) ? int(outputs.reduce<number>((a, v) => a + (v ?? 0), 0)) : '--'"
-        :unit="outputUnit"
-        color="#2a814b"
-        :loading="loading"
-        foot="水/汽按整个车间的产量计算"
-      />
-      <StatCard
-        label="区间单耗"
-        :value="unitValues.some((v) => v !== null) ? (unitValues.filter((v) => v !== null).pop() as number).toFixed(3) : '--'"
-        :unit="unitName || `${meta.unit}/标箱`"
-        color="#bd7e00"
-        :loading="loading"
-        foot="累计单耗 = 区间用量 ÷ 区间产量"
-      />
-      <StatCard
-        :label="`模型基准${isSteam ? '汽耗' : '水耗'}强度`"
-        :value="isSteam ? energyModel.steamPerBottleKg : energyModel.waterPerBottleL"
-        :unit="isSteam ? 'kg/瓶' : 'L/瓶'"
-        color="#1664ff"
-        foot="实际强度需产量接入后才能算"
       />
     </div>
 
