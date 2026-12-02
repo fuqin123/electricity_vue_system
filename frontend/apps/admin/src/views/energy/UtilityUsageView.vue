@@ -17,14 +17,14 @@
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { energyApi, int, type CostWaterResult, type PageQuery, type PageResult } from '@eep/shared';
+import { energyApi, energyModel, int, type CostWaterResult, type UnitConsumptionResult, type PageQuery, type PageResult } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
-import { closedHourText, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
-import { costWaterOption } from '@/utils/charts';
+import { closedHourText, defaultRangeFor, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
+import { costWaterOption, unitConsumptionOption } from '@/utils/charts';
 import { notImplemented } from '@/utils/pending';
 
 const props = defineProps<{ energy: 'water' | 'steam' }>();
@@ -37,7 +37,9 @@ const {
   data,
   load,
   rows,
+  outputs,
   outputUnit,
+  unitValues,
   unitName,
   showUsage,
   showOutput,
@@ -60,18 +62,24 @@ const {
 
 const router = useRouter();
 const isSteam = computed(() => props.energy === 'steam');
-// v1.8.8：水 / 汽用量页只看小时用量；单耗统一到「单耗分析」页（kg/箱，水扣成本水）
-granularity.value = 'hour';
-showOutput.value = false;
-showUnit.value = false;
-const QUICK = usageQuickSpans().filter((q) => q.gran === 'hour');
+// v1.8.8：水页只看小时用量，单耗在「水单耗」模式里看；汽页保持原来的用量+产量+单耗
+if (!isSteam.value) {
+  granularity.value = 'hour';
+  showOutput.value = false;
+  showUnit.value = false;
+}
+const QUICK = isSteam.value
+  ? usageQuickSpans()
+  : usageQuickSpans().filter((q) => q.gran === 'hour');
 
 /* ── 成本水利用率（v1.8.8，仅水页面）───────────────────
  * 成本水来自外部接口，只有每日一个数；因此这里固定日粒度，
  * 不展示产量 / 单耗，只给「总用水量 / 成本水用量 / 水利用率」三个数。
  */
-const mode = ref<'usage' | 'cost'>('usage');
+const mode = ref<'usage' | 'cost' | 'unit'>('usage');
 const costMode = computed(() => !isSteam.value && mode.value === 'cost');
+const unitMode = computed(() => !isSteam.value && mode.value === 'unit');
+const specialMode = computed(() => costMode.value || unitMode.value);
 const costWater = ref<CostWaterResult | null>(null);
 const costLoading = ref(false);
 const costLatest = computed(() => costWater.value?.latest ?? null);
@@ -81,11 +89,52 @@ const costEmpty = computed(
   () => costMode.value && !costLoading.value && (costWater.value?.rows.length ?? 0) === 0
 );
 
+/* ── 水单耗（v1.8.8）──
+ * 公式：(总用水量 − 成本水用量) × 1000 ÷ 标箱；成本水缺失当天显示 --。
+ * 与成本水一样只有日数据，所以固定日粒度，不展示小时。
+ */
+const unitData = ref<UnitConsumptionResult | null>(null);
+const unitLoading = ref(false);
+const unitRows = computed(() => {
+  const d = unitData.value;
+  if (!d) return [];
+  return d.labels
+    .map((label, i) => {
+      const usage = d.usageT[i] ?? null;
+      const cost = d.costWaterT[i] ?? null;
+      return {
+        label,
+        usage,
+        cost,
+        net: usage === null || cost === null ? null : usage - cost,
+        output: d.outputCases[i] ?? null,
+        unit: d.unitKg[i] ?? null
+      };
+    })
+    .reverse();
+});
+const unitUsageTotal = computed(() => sumNullable(unitData.value?.usageT));
+const unitCostTotal = computed(() => sumNullable(unitData.value?.costWaterT));
+const unitOutputTotal = computed(() => sumNullable(unitData.value?.outputCases));
+const unitOption = computed(() =>
+  unitData.value
+    ? unitConsumptionOption(unitData.value.labels, unitData.value.usageT, unitData.value.unitKg)
+    : null
+);
+const unitEmpty = computed(
+  () => unitMode.value && !unitLoading.value && (unitData.value?.labels.length ?? 0) === 0
+);
+
+function sumNullable(values: (number | null)[] | undefined): number | null {
+  if (!values || !values.some((v) => v !== null)) return null;
+  return values.reduce<number>((a, v) => a + (v ?? 0), 0);
+}
+
 function fmtCost(v: number | null | undefined): string {
   return v === null || v === undefined ? '--' : v.toFixed(3);
 }
 
-/** 成本水按自然日统计：默认当前自然月 1 日 → 今天 */
+/** 成本水 / 水单耗按自然月展示：默认当前月 1 日 → 今天 */
 function costMonthRange(): [string, string] {
   const now = new Date();
   const p = (n: number) => String(n).padStart(2, '0');
@@ -110,25 +159,45 @@ async function loadCostWater() {
   }
 }
 
-function switchMode(v: 'usage' | 'cost') {
+async function loadUnit() {
+  unitLoading.value = true;
+  try {
+    unitData.value = await energyApi.getUnitConsumption({
+      energy: 'water',
+      granularity: 'day',
+      from: range.value[0].slice(0, 10),
+      to: range.value[1].slice(0, 10)
+    });
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+    unitData.value = null;
+  } finally {
+    unitLoading.value = false;
+  }
+}
+
+function switchMode(v: 'usage' | 'cost' | 'unit') {
   mode.value = v;
   if (v === 'cost') {
     range.value = costMonthRange();
     void loadCostWater();
+  } else if (v === 'unit') {
+    range.value = costMonthRange();
+    void loadUnit();
   } else {
-    // 用量页固定小时粒度：回到本生产日，避免把成本水的整月区间带过来查 720 个小时
     range.value = [usageQuickStart(0), closedHourText()];
     void load();
   }
 }
 
 function onModeChange(v: string) {
-  switchMode(v === 'cost' ? 'cost' : 'usage');
+  switchMode(v === 'cost' ? 'cost' : v === 'unit' ? 'unit' : 'usage');
 }
 
-/** 查询 / 日期变化：成本水模式只打成本水接口 */
+/** 查询 / 日期变化：按当前模式打对应接口 */
 function reload() {
   if (costMode.value) void loadCostWater();
+  else if (unitMode.value) void loadUnit();
   else void load();
 }
 
@@ -137,6 +206,13 @@ function applyQuick(hours: number, gran: 'hour' | 'day' | 'month') {
   granularity.value = gran;
   // 终点取「最后一个已结算整点」：小时用量要等整点过后才算得出（v1.4.4）
   range.value = [usageQuickStart(hours), closedHourText()];
+  void load();
+}
+
+/** 汽页粒度切换：先套用该粒度的默认区间，再查询 */
+function onGranularityChange(g: 'hour' | 'day' | 'month') {
+  granularity.value = g;
+  range.value = defaultRangeFor(g);
   void load();
 }
 
@@ -203,9 +279,13 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         <el-radio-group :model-value="mode" size="small" @change="onModeChange">
           <el-radio-button value="usage">用量计量</el-radio-button>
           <el-radio-button value="cost">成本水利用率</el-radio-button>
+          <el-radio-button value="unit">水单耗</el-radio-button>
         </el-radio-group>
         <span v-if="costMode" class="query__hint">
           成本水每天 11:30 拉取上一日 · 仅日粒度
+        </span>
+        <span v-else-if="unitMode" class="query__hint">
+          水单耗 =（总用水量 − 成本水）× 1000 ÷ 标箱 · 仅日粒度
         </span>
       </div>
       <div class="query__row">
@@ -221,7 +301,15 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
           :clearable="false"
           style="width: 380px"
         />
-        <template v-if="!costMode">
+        <template v-if="!specialMode">
+          <template v-if="isSteam">
+            <span class="query__label">粒度</span>
+            <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
+              <el-radio-button value="hour">小时</el-radio-button>
+              <el-radio-button value="day">日</el-radio-button>
+              <el-radio-button value="month">月</el-radio-button>
+            </el-radio-group>
+          </template>
           <!-- 三级联动：车间 → 用能类型 → 计量点（v1.5.2） -->
           <span class="query__label">车间</span>
           <el-select
@@ -269,11 +357,22 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
             {{ q.label }}
           </el-button>
         </el-button-group>
+        <template v-if="isSteam">
+          <span class="query__label">显示</span>
+          <el-checkbox v-model="showUsage" size="small" @change="load">用量</el-checkbox>
+          <el-checkbox v-model="showOutput" size="small" @change="load">产量</el-checkbox>
+          <el-checkbox v-model="showUnit" size="small" @change="load">单耗</el-checkbox>
         </template>
-        <el-button type="primary" size="small" :loading="costMode ? costLoading : loading" @click="reload">查询</el-button>
+        </template>
+        <el-button
+          type="primary"
+          size="small"
+          :loading="costMode ? costLoading : unitMode ? unitLoading : loading"
+          @click="reload"
+        >查询</el-button>
       </div>
       <!-- 与电计量页统一：以下方一行展示当前口径与绑定入口 -->
-      <div v-if="!costMode" class="query__hint-row">
+      <div v-if="!specialMode" class="query__hint-row">
         <el-tag size="small" type="info" effect="plain">{{ selectionLabel }}</el-tag>
         <span class="query__hint">
           {{ selectedMeters.names.length ? `口径：${selectedMeters.names.slice(0, 4).join('、')}` : '车间总表口径' }}
@@ -285,7 +384,42 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
       </div>
     </el-card>
 
-    <div v-if="costMode" v-loading="costLoading" class="stat-grid">
+    <div v-if="unitMode" v-loading="unitLoading" class="stat-grid">
+      <StatCard
+        label="期间水单耗"
+        :value="fmtCost(unitData?.totalUnitKg)"
+        unit="kg/箱"
+        color="#722ed1"
+        :loading="unitLoading"
+        foot="（总用水量 − 成本水）× 1000 ÷ 标箱"
+      />
+      <StatCard
+        label="期间用水量"
+        :value="fmtCost(unitUsageTotal)"
+        unit="t"
+        color="#387bff"
+        :loading="unitLoading"
+        foot="按生产日汇总"
+      />
+      <StatCard
+        label="成本水抵扣"
+        :value="fmtCost(unitCostTotal)"
+        unit="t"
+        color="#bd7e00"
+        :loading="unitLoading"
+        foot="外部接口每日 11:30 采集"
+      />
+      <StatCard
+        label="期间产量"
+        :value="fmtCost(unitOutputTotal)"
+        unit="标箱"
+        color="#2a814b"
+        :loading="unitLoading"
+        foot="产量缺失或为 0 时单耗显示 --"
+      />
+    </div>
+
+    <div v-else-if="costMode" v-loading="costLoading" class="stat-grid">
       <StatCard
         label="总用水量"
         :value="fmtCost(costLatest?.totalWaterT)"
@@ -337,9 +471,34 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         :loading="loading"
         foot="缺数显示 --，不补 0"
       />
+      <template v-if="isSteam">
+        <StatCard
+          label="区间产量"
+          :value="outputs.some((v) => v !== null) ? int(outputs.reduce<number>((a, v) => a + (v ?? 0), 0)) : '--'"
+          :unit="outputUnit"
+          color="#2a814b"
+          :loading="loading"
+          foot="汽按整个车间的产量计算"
+        />
+        <StatCard
+          label="区间单耗"
+          :value="unitValues.some((v) => v !== null) ? (unitValues.filter((v) => v !== null).pop() as number).toFixed(3) : '--'"
+          :unit="unitName || `${meta.unit}/标箱`"
+          color="#bd7e00"
+          :loading="loading"
+          foot="累计单耗 = 区间用量 ÷ 区间产量"
+        />
+        <StatCard
+          label="模型基准汽耗强度"
+          :value="energyModel.steamPerBottleKg"
+          unit="kg/瓶"
+          color="#1664ff"
+          foot="实际强度需产量接入后才能算"
+        />
+      </template>
     </div>
 
-    <el-alert v-if="!costMode && emptyHint" type="info" :closable="false" show-icon class="mb-16" :title="emptyHint" />
+    <el-alert v-if="!specialMode && emptyHint" type="info" :closable="false" show-icon class="mb-16" :title="emptyHint" />
 
     <el-alert
       v-if="costEmpty"
@@ -351,8 +510,26 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
       description="外部接口每天 11:00 更新上一自然日数据，系统 11:30 拉取；可执行 python manage.py collect_cost_water 手动补采。"
     />
 
+    <el-alert
+      v-if="unitEmpty"
+      type="info"
+      :closable="false"
+      show-icon
+      class="mb-16"
+      title="暂无可用水单耗"
+      description="水单耗需要总用水量、成本水与标箱产量同时存在；成本水每天 11:30 采集上一日。"
+    />
+
     <ChartPanel
-      v-if="costMode"
+      v-if="unitMode"
+      title="水单耗趋势（kg/箱）"
+      :option="unitOption"
+      :height="320"
+      class="mt-16"
+    />
+
+    <ChartPanel
+      v-else-if="costMode"
       title="成本水日用量与水利用率"
       :option="costOption"
       :height="320"
@@ -367,7 +544,36 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
       class="mt-16"
     />
 
-    <el-card v-if="costMode" shadow="never" class="mt-16">
+    <el-card v-if="unitMode" shadow="never" class="mt-16">
+      <template #header>
+        <div class="card-head">
+          <span>水单耗明细</span>
+          <span class="card-head__note">
+            水单耗 =（总用水量 − 成本水）× 1000 ÷ 标箱 · 缺数显示 <code>--</code>
+          </span>
+        </div>
+      </template>
+      <el-table v-loading="unitLoading" :data="unitRows" size="small" max-height="440" empty-text="暂无可用水单耗">
+        <el-table-column prop="label" label="日期" min-width="120" />
+        <el-table-column label="总用水量（t）" min-width="130" align="right">
+          <template #default="{ row }">{{ fmtCost(row.usage) }}</template>
+        </el-table-column>
+        <el-table-column label="成本水（t）" min-width="120" align="right">
+          <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
+        </el-table-column>
+        <el-table-column label="净用量（t）" min-width="120" align="right">
+          <template #default="{ row }">{{ fmtCost(row.net) }}</template>
+        </el-table-column>
+        <el-table-column label="产量（标箱）" min-width="130" align="right">
+          <template #default="{ row }">{{ fmtCost(row.output) }}</template>
+        </el-table-column>
+        <el-table-column label="单耗（kg/箱）" min-width="140" align="right">
+          <template #default="{ row }">{{ fmtCost(row.unit) }}</template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <el-card v-else-if="costMode" shadow="never" class="mt-16">
       <template #header>
         <div class="card-head">
           <span>成本水日明细</span>

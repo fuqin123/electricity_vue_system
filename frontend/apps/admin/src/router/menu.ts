@@ -41,7 +41,6 @@ export const menuTree: MenuNode[] = [
       { path: '/energy/electric', title: '电计量', icon: 'DataLine' },
       { path: '/energy/water', title: '水计量', icon: 'DataAnalysis' },
       { path: '/energy/steam', title: '汽计量', icon: 'DataAnalysis' },
-      { path: '/energy/unit', title: '单耗分析', icon: 'Odometer' },
       { path: '/energy/report', title: '能源报表', icon: 'Document' }
     ]
   },
