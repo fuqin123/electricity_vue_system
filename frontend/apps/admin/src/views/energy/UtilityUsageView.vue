@@ -117,7 +117,8 @@ const unitNetValues = computed<(number | null)[]>(() => {
   return d.labels.map((_, i) => {
     const usage = d.usageT[i] ?? null;
     const cost = d.costWaterT[i] ?? null;
-    return usage === null || cost === null ? null : usage - cost;
+    // 减法可能带出浮点尾巴（如 100.10000000000001），统一收到 3 位小数
+    return usage === null || cost === null ? null : Math.round((usage - cost) * 1000) / 1000;
   });
 });
 const unitNetTotal = computed(() => sumNullable(unitNetValues.value));
@@ -125,7 +126,12 @@ const unitCostTotal = computed(() => sumNullable(unitData.value?.costWaterT));
 const unitOutputTotal = computed(() => sumNullable(unitData.value?.outputCases));
 const unitOption = computed(() =>
   unitData.value
-    ? unitConsumptionOption(unitData.value.labels, unitNetValues.value, unitData.value.unitKg)
+    ? unitConsumptionOption(
+        unitData.value.labels,
+        unitNetValues.value,
+        unitData.value.unitKg,
+        unitData.value.outputCases
+      )
     : null
 );
 const unitEmpty = computed(

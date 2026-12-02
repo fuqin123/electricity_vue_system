@@ -486,17 +486,78 @@ export function energyCumulativeOption(
 }
 
 /**
- * 水 / 汽单耗主图（v1.8.8）：用量柱（t）+ 单耗线（kg/箱）。
+ * 水单耗主图（v1.8.8）：工厂水用量柱（t）+ 产量柱（标箱）+ 单耗线（kg/箱）。
  *
  * 水单耗已扣成本水；成本水缺失的日期单耗为 null，线在这里断开，不补 0。
+ * 产量未接入时整根产量轴隐藏，图例同步少一项。
  */
 export function unitConsumptionOption(
   labels: string[],
   usageT: (number | null)[],
   unitKg: (number | null)[],
+  outputCases: (number | null)[] = [],
+  outputUnit = "标箱",
   color = "#387bff"
 ): EChartsOption {
   const xs = labels.map((l) => (l.length > 7 ? l.slice(5) : l));
+  const showOutput = hasValue(outputCases);
+  // 所有计算得到的数值统一保留 3 位小数（v1.8.8）
+  const fmt = (v: number | null | undefined) =>
+    v === null || v === undefined ? "--" : Number(v).toFixed(3);
+
+  const series: Record<string, unknown>[] = [
+    {
+      name: "工厂水用量（t）",
+      type: "bar",
+      yAxisIndex: 0,
+      data: usageT,
+      barMaxWidth: 18,
+      itemStyle: { color, opacity: 0.7, borderRadius: [2, 2, 0, 0] },
+    },
+  ];
+  if (showOutput) {
+    series.push({
+      name: `产量（${outputUnit}）`,
+      type: "bar",
+      yAxisIndex: 1,
+      data: outputCases,
+      barMaxWidth: 18,
+      // 与能源计量页的产量柱同色，避免同一个「产量」在不同页面是不同颜色
+      itemStyle: { color: "#2a814b", opacity: 0.75, borderRadius: [2, 2, 0, 0] },
+    });
+  }
+  series.push({
+    name: "单耗（kg/箱）",
+    type: "line",
+    yAxisIndex: showOutput ? 2 : 1,
+    data: unitKg,
+    connectNulls: false,
+    smooth: true,
+    symbol: "circle",
+    symbolSize: 5,
+    lineStyle: { width: 2, color: UNIT_COLOR },
+    itemStyle: { color: UNIT_COLOR, borderColor: "#ffffff", borderWidth: 1.5 },
+  });
+
+  const yAxis: Record<string, unknown>[] = [
+    { ...valAxis("t"), position: "left", min: 0 },
+  ];
+  if (showOutput) {
+    yAxis.push({
+      ...valAxis(outputUnit),
+      position: "right",
+      min: 0,
+      splitLine: { show: false },
+    });
+  }
+  yAxis.push({
+    ...valAxis("kg/箱"),
+    position: "right",
+    offset: showOutput ? 56 : 0,
+    min: 0,
+    splitLine: { show: false },
+  });
+
   return {
     animationDuration: 520,
     tooltip: {
@@ -512,8 +573,12 @@ export function unitConsumptionOption(
         let s = `<b style="color:${C.text}">${arr[0].axisValue}</b><br>`;
         arr.forEach((p) => {
           if (p.value === null || p.value === undefined) return;
-          const u = p.seriesName.includes("单耗") ? " kg/箱" : " t";
-          s += `${p.marker}${p.seriesName}：<b>${p.value}</b>${u}<br>`;
+          const u = p.seriesName.includes("单耗")
+            ? " kg/箱"
+            : p.seriesName.includes("产量")
+              ? ` ${outputUnit}`
+              : " t";
+          s += `${p.marker}${p.seriesName}：<b>${fmt(p.value)}</b>${u}<br>`;
         });
         return s;
       },
@@ -529,31 +594,8 @@ export function unitConsumptionOption(
     },
     grid: { left: 4, right: 24, top: 56, bottom: 2, containLabel: true },
     xAxis: catAxis(xs, xs.length > 24 ? 2 : "auto"),
-    yAxis: [
-      { ...valAxis("t"), position: "left", min: 0 },
-      { ...valAxis("kg/箱"), position: "right", min: 0, splitLine: { show: false } },
-    ],
-    series: [
-      {
-        name: "工厂水用量（t）",
-        type: "bar",
-        data: usageT,
-        barMaxWidth: 18,
-        itemStyle: { color, opacity: 0.7, borderRadius: [2, 2, 0, 0] },
-      },
-      {
-        name: "单耗（kg/箱）",
-        type: "line",
-        yAxisIndex: 1,
-        data: unitKg,
-        connectNulls: false,
-        smooth: true,
-        symbol: "circle",
-        symbolSize: 5,
-        lineStyle: { width: 2, color: UNIT_COLOR },
-        itemStyle: { color: UNIT_COLOR, borderColor: "#ffffff", borderWidth: 1.5 },
-      },
-    ],
+    yAxis,
+    series,
   } as EChartsOption;
 }
 
