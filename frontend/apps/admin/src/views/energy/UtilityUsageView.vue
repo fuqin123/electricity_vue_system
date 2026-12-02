@@ -68,9 +68,7 @@ if (!isSteam.value) {
   showOutput.value = false;
   showUnit.value = false;
 }
-const QUICK = isSteam.value
-  ? usageQuickSpans()
-  : usageQuickSpans().filter((q) => q.gran === 'hour');
+const QUICK = usageQuickSpans();
 
 /* ── 成本水利用率（v1.8.8，仅水页面）───────────────────
  * 成本水来自外部接口，只有每日一个数；因此这里固定日粒度，
@@ -113,12 +111,21 @@ const unitRows = computed(() => {
     })
     .reverse();
 });
-const unitUsageTotal = computed(() => sumNullable(unitData.value?.usageT));
+const unitNetValues = computed<(number | null)[]>(() => {
+  const d = unitData.value;
+  if (!d) return [];
+  return d.labels.map((_, i) => {
+    const usage = d.usageT[i] ?? null;
+    const cost = d.costWaterT[i] ?? null;
+    return usage === null || cost === null ? null : usage - cost;
+  });
+});
+const unitNetTotal = computed(() => sumNullable(unitNetValues.value));
 const unitCostTotal = computed(() => sumNullable(unitData.value?.costWaterT));
 const unitOutputTotal = computed(() => sumNullable(unitData.value?.outputCases));
 const unitOption = computed(() =>
   unitData.value
-    ? unitConsumptionOption(unitData.value.labels, unitData.value.usageT, unitData.value.unitKg)
+    ? unitConsumptionOption(unitData.value.labels, unitNetValues.value, unitData.value.unitKg)
     : null
 );
 const unitEmpty = computed(
@@ -185,6 +192,7 @@ function switchMode(v: 'usage' | 'cost' | 'unit') {
     range.value = costMonthRange();
     void loadUnit();
   } else {
+    granularity.value = 'hour';
     range.value = [usageQuickStart(0), closedHourText()];
     void load();
   }
@@ -394,12 +402,12 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         foot="（总用水量 − 成本水）× 1000 ÷ 标箱"
       />
       <StatCard
-        label="期间用水量"
-        :value="fmtCost(unitUsageTotal)"
+        label="工厂水用量"
+        :value="fmtCost(unitNetTotal)"
         unit="t"
         color="#387bff"
         :loading="unitLoading"
-        foot="按生产日汇总"
+        foot="总用水量 − 成本水（按生产日汇总）"
       />
       <StatCard
         label="成本水抵扣"
@@ -561,7 +569,7 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         <el-table-column label="成本水（t）" min-width="120" align="right">
           <template #default="{ row }">{{ fmtCost(row.cost) }}</template>
         </el-table-column>
-        <el-table-column label="净用量（t）" min-width="120" align="right">
+        <el-table-column label="工厂水用量（t）" min-width="130" align="right">
           <template #default="{ row }">{{ fmtCost(row.net) }}</template>
         </el-table-column>
         <el-table-column label="产量（标箱）" min-width="130" align="right">

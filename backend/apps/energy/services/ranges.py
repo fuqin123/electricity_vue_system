@@ -274,14 +274,19 @@ def _production_month_series(
 def _unit_consumption(
     usage: list[float | None], production: list[float | None], usage_unit: str, production_unit: str
 ) -> tuple[list[float | None], str]:
-    """单耗 = 用量 ÷ 产量（按 1 个产量单位）。产量缺 / ≤0 → None。"""
+    """单耗 = 用量 ÷ 产量（按 1 个产量单位）。产量缺 / ≤0 → None。
+
+    v1.8.8：水 / 汽的用量单位是 t / m³，而现场单耗口径统一按 **kg** 计算，
+    因此这类用量先 ×1000 再除，单位输出 `kg/<产量单位>`；电量仍是 kWh。
+    """
+    to_kg = usage_unit in ("t", "m³", "m3", "吨")
     values: list[float | None] = []
     for u, o in zip(usage, production):
         if u is None or o is None or o <= 0:
             values.append(None)
         else:
-            values.append(round(u / o, 3))
-    return values, f"{usage_unit}/{production_unit}"
+            values.append(round((u * 1000 if to_kg else u) / o, 3))
+    return values, f"{'kg' if to_kg else usage_unit}/{production_unit}"
 
 
 def _binding_workshop_id(workshop: str | None) -> int | None:

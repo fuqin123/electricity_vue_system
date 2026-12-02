@@ -535,7 +535,7 @@ export function unitConsumptionOption(
     ],
     series: [
       {
-        name: "用量（t）",
+        name: "工厂水用量（t）",
         type: "bar",
         data: usageT,
         barMaxWidth: 18,
