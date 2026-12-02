@@ -24,6 +24,7 @@ from apps.energy.management.commands import collect_production
 from apps.energy.management.commands.ingest_production import write_production
 from apps.energy import api
 from apps.energy.models import (
+    CostWaterDaily,
     EnergyAlarm,
     EnergyGateway,
     EnergyCollectLog,
@@ -57,6 +58,7 @@ from apps.energy.models import (
 )
 from apps.energy.services import alerts
 from apps.energy.services import business_day as B
+from apps.energy.services import cost_water as cost_water_service
 from apps.energy.services import plc as plc_service
 from apps.energy.services import ranges, registry, slots
 from apps.energy.services import summary as S
@@ -5018,3 +5020,81 @@ class PlcProductionTests(TestCase):
         option = next(p for p in data["options"]["points"] if p["code"] == self.point.code)
         self.assertIn(option["role"], ("bottle", "case", "spec"))
         self.assertTrue(option["roleLabel"])
+
+
+class CostWaterTests(TestCase):
+    """v1.8.8：成本水每日采集 + 水利用率口径。"""
+
+    DAY = datetime(2026, 12, 1).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        assert cls.ws is not None
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-CW", name="成本水测试网关", kind=EnergyGateway.KIND_MODBUS,
+            host="127.0.0.1", port=1,
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="TB-W-CW", name="车间总水表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+        # 自然日 00—23 点各 100 t → 总用水量 2400 t
+        for h in range(24):
+            EnergyHourly.objects.create(
+                meter=cls.meter, line=cls.ws, energy_type=cls.meter.energy_type,
+                stat_date=cls.DAY, stat_hour=h,
+                consumption=Decimal("100"), quality=EnergyHourly.Q_OK,
+            )
+
+    @staticmethod
+    def _payload() -> dict:
+        return {
+            "meta": {"status": 200, "msg": "碳水车间 2026-12-01 总用量 2956.394（9 条）"},
+            "data": {
+                "date": "2026-12-01", "workshop": "碳水车间",
+                "total_water_usage": 2956.394, "record_count": 9, "non_zero_count": 5,
+            },
+        }
+
+    def test_成本水入库与利用率按自然日计算(self):
+        obj = cost_water_service.store_payload(self._payload())
+        self.assertEqual(obj.stat_date, self.DAY)
+        self.assertEqual(obj.total_water_usage, Decimal("2956.394"))
+
+        data = cost_water_service.daily_series(self.DAY, self.DAY)
+        self.assertEqual(len(data["rows"]), 1)
+        row = data["rows"][0]
+        self.assertEqual(row["totalWaterT"], 2400.0)
+        self.assertEqual(row["costWaterT"], 2956.394)
+        self.assertAlmostEqual(
+            row["utilization"], round(2956.394 * 0.65 / 2400 * 100, 3), places=3
+        )
+        self.assertEqual(data["latest"]["date"], "2026-12-01")
+
+        client = Client()
+        res = client.get(
+            "/api/energy/cost-water", {"from": "2026-12-01", "to": "2026-12-01"}
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["factor"], 0.65)
+        self.assertEqual(body["rows"][0]["costWaterT"], 2956.394)
+
+    def test_11点30后才拉取且昨日已采则跳过(self):
+        before = datetime(2026, 12, 2, 11, 29)
+        due = datetime(2026, 12, 2, 11, 30)
+        self.assertFalse(cost_water_service.if_due(before))
+        self.assertTrue(cost_water_service.if_due(due))
+        CostWaterDaily.objects.create(
+            stat_date=datetime(2026, 12, 1).date(), total_water_usage=Decimal("2956.394")
+        )
+        self.assertFalse(cost_water_service.if_due(due))
+
+    def test_总用水为0时利用率为null不补0(self):
+        EnergyHourly.objects.filter(meter=self.meter).delete()
+        cost_water_service.store_payload(self._payload())
+        data = cost_water_service.daily_series(self.DAY, self.DAY)
+        row = data["rows"][0]
+        self.assertIsNone(row["totalWaterT"])
+        self.assertIsNone(row["utilization"])

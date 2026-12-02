@@ -1654,6 +1654,38 @@ class ProductionCaseHourly(models.Model):
         return f"{self.line_id} {self.stat_date} {self.stat_hour}时={self.standard_cases}标箱"
 
 
+class CostWaterDaily(models.Model):
+    """成本水每日用量（v1.8.8）—— 外部接口 `/api/energy/carbohydrate`。
+
+    接口每天 11:00 更新**上一自然日**的数据，采集任务每天 11:30 拉取一次。
+    它与能源计量不同：
+      · 只有每日一个数，没有小时明细，因此页面只提供「日」粒度；
+      · `stat_date` 用接口返回的 `data.date`（自然日），不按生产日切分 ——
+        对方按自然日汇总，硬套生产日反而两边对不上；
+      · 水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%，总用水量取本系统水表
+        同一自然日（00:00—24:00）的合计，避免拿生产日窗口与自然日成本水相除。
+    """
+
+    stat_date = models.DateField("日期", unique=True)
+    workshop = models.CharField("车间", max_length=64, blank=True, default="")
+    total_water_usage = models.DecimalField("成本水用量(t)", max_digits=14, decimal_places=3)
+    record_count = models.PositiveIntegerField("记录数", default=0)
+    non_zero_count = models.PositiveIntegerField("非零记录数", default=0)
+    meta_msg = models.CharField("接口说明", max_length=200, blank=True, default="")
+    raw = models.JSONField("原始响应", default=dict, blank=True)
+    fetched_at = models.DateTimeField("采集时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "cost_water_daily"
+        ordering = ["-stat_date"]
+        verbose_name = "成本水日用量"
+        verbose_name_plural = "成本水日用量"
+
+    def __str__(self) -> str:
+        return f"{self.stat_date} 成本水 {self.total_water_usage} t"
+
+
 class ProductionBindingAssignment(models.Model):
     """产量绑定设备 ↔ PLC 点位。"""
 

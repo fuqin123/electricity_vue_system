@@ -3,7 +3,7 @@
  * 配色取自源力设计系统 chart-1..5：蓝 / 绿 / 黄 / 红 / 深灰
  */
 import type { EChartsOption } from "echarts";
-import type { TrendPoint } from "@eep/shared";
+import type { CostWaterRow, TrendPoint } from "@eep/shared";
 
 const C = {
   blue: "#1664ff",
@@ -482,6 +482,84 @@ export function energyCumulativeOption(
     xAxis: catAxis(i.labels, i.labelInterval ?? "auto"),
     yAxis,
     series,
+  } as EChartsOption;
+}
+
+/**
+ * 成本水日用量与水利用率（v1.8.8）。
+ *
+ * 两根柱：总用水量（本系统水表自然日合计）/ 成本水用量（外部接口）；
+ * 一条线：水利用率（%）。只有日粒度，缺数留空，不补 0。
+ */
+export function costWaterOption(rows: CostWaterRow[]): EChartsOption {
+  const labels = rows.map((r) => r.date.slice(5));
+  const total = rows.map((r) => r.totalWaterT);
+  const cost = rows.map((r) => r.costWaterT);
+  const util = rows.map((r) => r.utilization);
+  return {
+    animationDuration: 520,
+    tooltip: {
+      ...tip(),
+      formatter: (ps: unknown) => {
+        const arr = ps as Array<{
+          axisValue: string;
+          marker: string;
+          seriesName: string;
+          value: number | null;
+        }>;
+        if (!arr.length) return "";
+        let s = `<b style="color:${C.text}">${arr[0].axisValue}</b><br>`;
+        arr.forEach((p) => {
+          if (p.value === null || p.value === undefined) return;
+          const u = p.seriesName.includes("利用率") ? "%" : " t";
+          s += `${p.marker}${p.seriesName}：<b>${p.value}</b>${u}<br>`;
+        });
+        return s;
+      },
+    },
+    legend: {
+      show: true,
+      right: 0,
+      top: 0,
+      itemWidth: 8,
+      itemHeight: 8,
+      icon: "roundRect",
+      textStyle: { color: C.slate, fontSize: 12, fontFamily: FONT },
+    },
+    grid: { left: 4, right: 24, top: 56, bottom: 2, containLabel: true },
+    xAxis: catAxis(labels, rows.length > 24 ? 2 : "auto"),
+    yAxis: [
+      { ...valAxis("t"), position: "left", min: 0 },
+      { ...valAxis("%"), position: "right", min: 0, splitLine: { show: false } },
+    ],
+    series: [
+      {
+        name: "总用水量（t）",
+        type: "bar",
+        data: total,
+        barMaxWidth: 16,
+        itemStyle: { color: "#387bff", opacity: 0.75, borderRadius: [2, 2, 0, 0] },
+      },
+      {
+        name: "成本水用量（t）",
+        type: "bar",
+        data: cost,
+        barMaxWidth: 16,
+        itemStyle: { color: "#bd7e00", opacity: 0.75, borderRadius: [2, 2, 0, 0] },
+      },
+      {
+        name: "水利用率（%）",
+        type: "line",
+        yAxisIndex: 1,
+        data: util,
+        connectNulls: false,
+        smooth: true,
+        symbol: "circle",
+        symbolSize: 5,
+        lineStyle: { width: 2, color: UNIT_COLOR },
+        itemStyle: { color: UNIT_COLOR, borderColor: "#ffffff", borderWidth: 1.5 },
+      },
+    ],
   } as EChartsOption;
 }
 

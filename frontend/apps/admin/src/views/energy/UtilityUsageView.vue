@@ -14,15 +14,17 @@
  *   界面上根本看不出查的是哪一块（见 `meter-categories` 树）。
  *   注意第三级给的是**计量点**而不是产线，两者语义完全不同。
  */
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
-import { energyModel, int, type PageQuery, type PageResult } from '@eep/shared';
+import { ElMessage } from 'element-plus';
+import { energyApi, energyModel, int, type CostWaterResult, type PageQuery, type PageResult } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
 import { closedHourText, defaultRangeFor, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
+import { costWaterOption } from '@/utils/charts';
 import { notImplemented } from '@/utils/pending';
 
 const props = defineProps<{ energy: 'water' | 'steam' }>();
@@ -61,6 +63,70 @@ const {
 const router = useRouter();
 const isSteam = computed(() => props.energy === 'steam');
 const QUICK = usageQuickSpans();
+
+/* ── 成本水利用率（v1.8.8，仅水页面）───────────────────
+ * 成本水来自外部接口，只有每日一个数；因此这里固定日粒度，
+ * 不展示产量 / 单耗，只给「总用水量 / 成本水用量 / 水利用率」三个数。
+ */
+const mode = ref<'usage' | 'cost'>('usage');
+const costMode = computed(() => !isSteam.value && mode.value === 'cost');
+const costWater = ref<CostWaterResult | null>(null);
+const costLoading = ref(false);
+const costLatest = computed(() => costWater.value?.latest ?? null);
+const costRows = computed(() => [...(costWater.value?.rows ?? [])].reverse());
+const costOption = computed(() => (costWater.value ? costWaterOption(costWater.value.rows) : null));
+const costEmpty = computed(
+  () => costMode.value && !costLoading.value && (costWater.value?.rows.length ?? 0) === 0
+);
+
+function fmtCost(v: number | null | undefined): string {
+  return v === null || v === undefined ? '--' : v.toFixed(3);
+}
+
+/** 成本水按自然日统计：默认当前自然月 1 日 → 今天 */
+function costMonthRange(): [string, string] {
+  const now = new Date();
+  const p = (n: number) => String(n).padStart(2, '0');
+  return [
+    `${now.getFullYear()}-${p(now.getMonth() + 1)}-01 00:00`,
+    `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())} 23:59`
+  ];
+}
+
+async function loadCostWater() {
+  costLoading.value = true;
+  try {
+    costWater.value = await energyApi.getCostWater({
+      from: range.value[0].slice(0, 10),
+      to: range.value[1].slice(0, 10)
+    });
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+    costWater.value = null;
+  } finally {
+    costLoading.value = false;
+  }
+}
+
+function switchMode(v: 'usage' | 'cost') {
+  mode.value = v;
+  if (v === 'cost') {
+    range.value = costMonthRange();
+    void loadCostWater();
+  } else {
+    void load();
+  }
+}
+
+function onModeChange(v: string) {
+  switchMode(v === 'cost' ? 'cost' : 'usage');
+}
+
+/** 查询 / 日期变化：成本水模式只打成本水接口 */
+function reload() {
+  if (costMode.value) void loadCostWater();
+  else void load();
+}
 
 function applyQuick(hours: number, gran: 'hour' | 'day' | 'month') {
   // 先切粒度（触发默认区间），再用快捷区间覆盖，顺序不能反。
@@ -134,6 +200,16 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
     </PageHeader>
 
     <el-card shadow="never" class="mb-16">
+      <div v-if="!isSteam" class="query__row" style="margin-bottom: 10px">
+        <span class="query__label">查看</span>
+        <el-radio-group :model-value="mode" size="small" @change="onModeChange">
+          <el-radio-button value="usage">用量计量</el-radio-button>
+          <el-radio-button value="cost">成本水利用率</el-radio-button>
+        </el-radio-group>
+        <span v-if="costMode" class="query__hint">
+          成本水每天 11:30 拉取上一日 · 仅日粒度
+        </span>
+      </div>
       <div class="query__row">
         <span class="query__label">起止时间</span>
         <el-date-picker
@@ -147,25 +223,26 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
           :clearable="false"
           style="width: 380px"
         />
-        <span class="query__label">粒度</span>
-        <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
-          <el-radio-button value="hour">小时</el-radio-button>
-          <el-radio-button value="day">日</el-radio-button>
-          <el-radio-button value="month">月</el-radio-button>
-        </el-radio-group>
-        <!-- 三级联动：车间 → 用能类型 → 计量点（v1.5.2） -->
-        <span class="query__label">车间</span>
-        <el-select
-          v-model="workshop"
-          size="small"
-          style="width: 140px"
-          :loading="treeLoading"
-          placeholder="选择车间"
-          @change="load"
-        >
-          <el-option v-for="w in tree" :key="w.workshopCode" :label="w.workshop" :value="w.workshopCode" />
-        </el-select>
-        <span class="query__label">类型</span>
+        <template v-if="!costMode">
+          <span class="query__label">粒度</span>
+          <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
+            <el-radio-button value="hour">小时</el-radio-button>
+            <el-radio-button value="day">日</el-radio-button>
+            <el-radio-button value="month">月</el-radio-button>
+          </el-radio-group>
+          <!-- 三级联动：车间 → 用能类型 → 计量点（v1.5.2） -->
+          <span class="query__label">车间</span>
+          <el-select
+            v-model="workshop"
+            size="small"
+            style="width: 140px"
+            :loading="treeLoading"
+            placeholder="选择车间"
+            @change="load"
+          >
+            <el-option v-for="w in tree" :key="w.workshopCode" :label="w.workshop" :value="w.workshopCode" />
+          </el-select>
+          <span class="query__label">类型</span>
         <el-select
           v-model="usageType"
           size="small"
@@ -204,10 +281,11 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
             {{ q.label }}
           </el-button>
         </el-button-group>
-        <el-button type="primary" size="small" :loading="loading" @click="load">查询</el-button>
+        </template>
+        <el-button type="primary" size="small" :loading="costMode ? costLoading : loading" @click="reload">查询</el-button>
       </div>
       <!-- 与电计量页统一：以下方一行展示当前口径与绑定入口 -->
-      <div class="query__hint-row">
+      <div v-if="!costMode" class="query__hint-row">
         <el-tag size="small" type="info" effect="plain">{{ selectionLabel }}</el-tag>
         <span class="query__hint">
           {{ selectedMeters.names.length ? `口径：${selectedMeters.names.slice(0, 4).join('、')}` : '车间总表口径' }}
@@ -219,7 +297,34 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
       </div>
     </el-card>
 
-    <div class="stat-grid">
+    <div v-if="costMode" v-loading="costLoading" class="stat-grid">
+      <StatCard
+        label="总用水量"
+        :value="fmtCost(costLatest?.totalWaterT)"
+        unit="t"
+        color="#387bff"
+        :loading="costLoading"
+        :foot="costLatest ? `${costLatest.date} · 本系统水表自然日合计` : '暂无数据'"
+      />
+      <StatCard
+        label="成本水用量"
+        :value="fmtCost(costLatest?.costWaterT)"
+        unit="t"
+        color="#bd7e00"
+        :loading="costLoading"
+        :foot="costLatest?.costWaterPresent ? `${costLatest.date} · 外部接口` : '尚未采集（每天 11:30 拉取上一日）'"
+      />
+      <StatCard
+        label="水利用率"
+        :value="fmtCost(costLatest?.utilization)"
+        unit="%"
+        color="#722ed1"
+        :loading="costLoading"
+        :foot="`成本水 × ${costWater?.factor ?? 0.65} ÷ 总用水量 × 100%`"
+      />
+    </div>
+
+    <div v-else class="stat-grid">
       <StatCard
         :label="`区间累计用${isSteam ? '汽' : '水'}`"
         :value="totalT === null || totalT === undefined ? '--' : totalT.toFixed(3)"
@@ -269,16 +374,65 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
       />
     </div>
 
-    <el-alert v-if="emptyHint" type="info" :closable="false" show-icon class="mb-16" :title="emptyHint" />
+    <el-alert v-if="!costMode && emptyHint" type="info" :closable="false" show-icon class="mb-16" :title="emptyHint" />
+
+    <el-alert
+      v-if="costEmpty"
+      type="info"
+      :closable="false"
+      show-icon
+      class="mb-16"
+      title="尚未采集成本水数据"
+      description="外部接口每天 11:00 更新上一自然日数据，系统 11:30 拉取；可执行 python manage.py collect_cost_water 手动补采。"
+    />
 
     <ChartPanel
+      v-if="costMode"
+      title="成本水日用量与水利用率"
+      :option="costOption"
+      :height="320"
+      class="mt-16"
+    />
+
+    <ChartPanel
+      v-else
       :title="`区间用${isSteam ? '汽' : '水'}趋势 · ${selectionLabel}`"
       :option="chartOption"
       :height="280"
       class="mt-16"
     />
 
-    <div class="mt-16">
+    <el-card v-if="costMode" shadow="never" class="mt-16">
+      <template #header>
+        <div class="card-head">
+          <span>成本水日明细</span>
+          <span class="card-head__note">
+            总用水量取本系统水表自然日合计 · 成本水取外部接口 · 缺数显示 <code>--</code>
+          </span>
+        </div>
+      </template>
+      <el-table v-loading="costLoading" :data="costRows" size="small" max-height="420" empty-text="暂无成本水数据">
+        <el-table-column prop="date" label="日期" width="120" />
+        <el-table-column label="总用水量（t）" min-width="130" align="right">
+          <template #default="{ row }">{{ fmtCost(row.totalWaterT) }}</template>
+        </el-table-column>
+        <el-table-column label="成本水用量（t）" min-width="140" align="right">
+          <template #default="{ row }">{{ fmtCost(row.costWaterT) }}</template>
+        </el-table-column>
+        <el-table-column label="水利用率（%）" min-width="140" align="right">
+          <template #default="{ row }">{{ fmtCost(row.utilization) }}</template>
+        </el-table-column>
+        <el-table-column label="状态" width="110">
+          <template #default="{ row }">
+            <el-tag :type="row.costWaterPresent ? 'success' : 'info'" size="small">
+              {{ row.costWaterPresent ? '已采集' : '未采集' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+
+    <div v-else class="mt-16">
       <TablePage
         :columns="columns"
         :fetch="fetchHours"
@@ -323,5 +477,14 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
   gap: 8px;
   margin-top: 10px;
   flex-wrap: wrap;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.card-head__note {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>

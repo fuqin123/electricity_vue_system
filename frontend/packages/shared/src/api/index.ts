@@ -402,6 +402,22 @@ export const energyApi = {
     });
   },
 
+  /**
+   * 成本水日用量与水利用率（v1.8.8）。
+   * 外部接口每天 11:30 拉取上一自然日；这里只有**日**粒度。
+   */
+  async getCostWater(params: { from?: string; to?: string } = {}): Promise<CostWaterResult> {
+    if (!useApi('energy.costWater')) {
+      return delay(
+        { from: params.from ?? '', to: params.to ?? '', factor: 0.65, rows: [], latest: null },
+        120
+      );
+    }
+    return request<CostWaterResult>('/api/energy/cost-water', {
+      params: { from: params.from, to: params.to }
+    });
+  },
+
   /** 小时用量明细（可导出 / 复核），支持时间范围与分页 */
   async getHourlyRange(params: {
     from: string;
@@ -1329,8 +1345,7 @@ export interface DashboardPeriodTotals {
 export interface DashboardResult {
   from: string;
   to: string;
-  granularity: 'hour' | 'day' | 'month' | 'year';
-  line?: string | null;
+  granularity: 'hour' | 'day' | 'month' | 'year';  line?: string | null;
   labels: string[];
   bucketCount: number;
   /** 产量序列单位：v1.8.4 起优先「标箱」，没有标箱数据时才退回「瓶」 */
@@ -1351,6 +1366,30 @@ export interface DashboardResult {
     perCaseCost: number | null;
   };
   cadence?: string;
+}
+
+/** 成本水每日行（v1.8.8）：总用水量取本系统水表自然日合计，成本水取外部接口 */
+export interface CostWaterRow {
+  date: string;
+  /** 本系统水表在同一自然日的合计（t）；缺数 → null */
+  totalWaterT: number | null;
+  /** 外部接口给出的成本水用量（t）；未采集 → null */
+  costWaterT: number | null;
+  /** 水利用率（%）= 成本水 × factor ÷ 总用水量 × 100；算不出 → null */
+  utilization: number | null;
+  /** 当天是否已采到成本水 */
+  costWaterPresent: boolean;
+  fetchedAt?: string | null;
+}
+
+export interface CostWaterResult {
+  from: string;
+  to: string;
+  /** 利用率公式系数（0.65） */
+  factor: number;
+  rows: CostWaterRow[];
+  /** 最近一个有成本水数据的日期（三张卡用）；全无 → null */
+  latest: CostWaterRow | null;
 }
 
 /** 仪表原始读数（energy_raw）—— 累计值本身，不是用量 */

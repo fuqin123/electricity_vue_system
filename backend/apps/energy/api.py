@@ -87,6 +87,7 @@ from .models import (
 )
 from .services import business_day as B
 from .services import standards as STD
+from .services import cost_water as CW
 from .services import ranges, slots
 from .services import summary as S
 from .services.snapshot import build_line, build_overview
@@ -1254,6 +1255,42 @@ def dashboard(request: HttpRequest) -> JsonResponse:
     )
     data["cadence"] = slots.describe()
     return json_ok(data)
+
+
+@require_GET
+def cost_water(request: HttpRequest) -> JsonResponse:
+    """成本水日用量与水利用率（v1.8.8，后台水计量页「成本水利用率」用）。
+
+    参数：
+      from / to   `YYYY-MM-DD`，缺省为近 30 个自然日。
+
+    返回：
+      rows[]   每个自然日的 总用水量 / 成本水用量 / 水利用率（%）
+      latest   最近一个有成本水数据的日期（页面三张卡用）
+      factor   水利用率公式系数（0.65）
+
+    ⚠ 只有日粒度；总用水量按**自然日 00:00—24:00** 取本系统水表合计，
+      与外部接口的自然日口径一致（不能用生产日窗口）。
+    """
+    now = datetime.now()
+    raw_from = request.GET.get("from")
+    raw_to = request.GET.get("to")
+    try:
+        start = parse_date(raw_from) if raw_from else None
+        end = parse_date(raw_to) if raw_to else None
+        if raw_from and start is None:
+            raise ValueError(raw_from)
+        if raw_to and end is None:
+            raise ValueError(raw_to)
+    except ValueError:
+        return json_err("日期格式必须是 YYYY-MM-DD")
+    end = end or now.date()
+    start = start or (end - timedelta(days=29))
+    if end < start:
+        start, end = end, start
+    if (end - start).days > 366:
+        start = end - timedelta(days=366)
+    return json_ok(CW.daily_series(start, end))
 
 
 @require_GET
