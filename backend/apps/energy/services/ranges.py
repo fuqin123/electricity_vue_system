@@ -45,6 +45,7 @@ from ..models import (
 from . import business_day as B
 from . import cost
 from . import coverage as C
+from . import data_quality as DQ
 from . import summary as S
 from .coverage import (
     Q_UNCONNECTED,
@@ -278,15 +279,41 @@ def _unit_consumption(
 
     v1.8.8：水 / 汽的用量单位是 t / m³，而现场单耗口径统一按 **kg** 计算，
     因此这类用量先 ×1000 再除，单位输出 `kg/<产量单位>`；电量仍是 kWh。
+    ⚠ 用量与产量都**成功采到今天就是 0** 时，单耗显示 0（不是 `--`）：
+      `--` 只留给缺采 / 采集异常，不能把正常的 0 也当成缺数。
     """
     to_kg = usage_unit in ("t", "m³", "m3", "吨")
     values: list[float | None] = []
     for u, o in zip(usage, production):
-        if u is None or o is None or o <= 0:
+        if u is None or o is None:
             values.append(None)
-        else:
+        elif o > 0:
             values.append(round((u * 1000 if to_kg else u) / o, 3))
+        elif u == 0:
+            values.append(0.0)
+        else:
+            values.append(None)
     return values, f"{'kg' if to_kg else usage_unit}/{production_unit}"
+
+
+def _suppress_low_hourly_output(
+    units: list[float | None], production: list[float | None]
+) -> list[float | None]:
+    """小时产量低于系统参数下限时，该小时不参与单耗统计（v1.8.8）。
+
+    停产时有人经过电眼会让个别小时多出 1—2 箱，除出来的单耗明显异常。
+    这里只隐藏「单耗」，产量与用量的原始值照常显示 —— 成功采到的 0
+    仍要正确呈现，不能因为过滤而变成 `--`。
+    """
+    threshold = DQ.min_hourly_cases()
+    if threshold <= 0:
+        return units
+    return [
+        # 只过滤「有产出但明显偏小」的小时；产量与用量都为 0 的正常停产
+        # 已在 _unit_consumption 里得到 0，不能被当成异常抹成 None。
+        None if (o is not None and 0 < o < threshold) else u
+        for u, o in zip(units, production)
+    ]
 
 
 def _binding_workshop_id(workshop: str | None) -> int | None:
@@ -956,6 +983,8 @@ def usage_range(
         unit_values, unit_name = _unit_consumption(
             primary_vals or [None] * len(prod_values), prod_values, primary_unit, prod_unit
         )
+        if granularity == "hour":
+            unit_values = _suppress_low_hourly_output(unit_values, prod_values)
         production = {
             "values": prod_values,
             "unit": prod_unit,
@@ -1103,6 +1132,8 @@ def usage_range(
     unit_values, unit_name = _unit_consumption(
         usage_values or [None] * len(prod_values), prod_values, "kWh", prod_unit
     )
+    if granularity == "hour":
+        unit_values = _suppress_low_hourly_output(unit_values, prod_values)
     production = {
         "values": prod_values,
         "unit": prod_unit,
@@ -1287,13 +1318,20 @@ def _cumulative(values: list[float | None]) -> tuple[list[float | None], list[in
 
 
 def _unit_series(cum_usage: list[float | None], cum_out: list[float | None], scale: float) -> list[float | None]:
-    """累计单耗 = 累计用量 ÷（累计产量 ÷ scale）。产量缺 → None，绝不补 0。"""
+    """累计单耗 = 累计用量 ÷（累计产量 ÷ scale）。产量缺 → None，绝不补 0。
+
+    但累计用量与累计产量都明确为 0 时返回 0（成功采到的 0 不是缺数）。
+    """
     out: list[float | None] = []
     for u, o in zip(cum_usage, cum_out):
-        if u is None or o is None or o <= 0:
+        if u is None or o is None:
             out.append(None)
-            continue
-        out.append(round(u / (o / scale), 3))
+        elif o > 0:
+            out.append(round(u / (o / scale), 3))
+        elif u == 0:
+            out.append(0.0)
+        else:
+            out.append(None)
     return out
 
 
@@ -1365,22 +1403,33 @@ def _cumulative_kg(
             continue
         acc_net += net
         acc_out += o
-        out.append(round(acc_net * 1000 / acc_out, 3) if acc_out > 0 else None)
+        if acc_out > 0:
+            out.append(round(acc_net * 1000 / acc_out, 3))
+        elif acc_net == 0:
+            # 累计净用量与累计产量都成功采到 0 → 单耗 0，不是缺数
+            out.append(0.0)
+        else:
+            out.append(None)
     return out
 
 
 def _kg_per_case(
     usage_t: float | None, cost_t: float | None, output_cases: float | None, energy: str
 ) -> float | None:
-    """kg/箱：用量(t) × 1000 ÷ 标箱产量；水要先扣成本水。"""
-    if usage_t is None or output_cases is None or output_cases <= 0:
+    """kg/箱：用量(t) × 1000 ÷ 标箱产量；水要先扣成本水。
+
+    产量为 0 时：净用量也为 0 → 0（正常停产），否则 None（有投入无产出，无法算单耗）。
+    """
+    if usage_t is None or output_cases is None:
         return None
     net = usage_t
     if energy == "water":
         if cost_t is None:
             return None
         net = usage_t - cost_t
-    return round(net * 1000 / output_cases, 3)
+    if output_cases > 0:
+        return round(net * 1000 / output_cases, 3)
+    return 0.0 if net == 0 else None
 
 
 def unit_consumption_range(

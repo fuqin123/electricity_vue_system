@@ -60,6 +60,14 @@ DEFAULTS: list[dict] = [
         "remark": "端点偏离/区间时长在该范围内视为正常；超出仍保留数值并进入 11:00 人工复核告警。",
     },
     {
+        "key": "data_quality.min_hourly_cases",
+        "name": "小时单箱统计下限",
+        "value": Decimal("0"),
+        "unit": "标箱",
+        "group": "数据质量",
+        "remark": "小时标箱产量低于该值时视为停产或电眼误触发，该小时不参与单耗统计；0 表示不启用。",
+    },
+    {
         "key": "package.bottles_per_case",
         "name": "箱规",
         "value": Decimal("24"),

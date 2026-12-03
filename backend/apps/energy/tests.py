@@ -4907,6 +4907,49 @@ class PlcProductionTests(TestCase):
         self.assertIn(10.0, [v for v in body["production"]["values"] if v is not None])
         self.assertTrue(body["unitConsumption"]["unit"].endswith("/标箱"))
 
+    def test_小时单箱低于参数下限时该小时单耗不统计(self):
+        """v1.8.8：停产时电眼误触发的小产量不让单耗出现异常尖峰。"""
+        SystemParam.objects.update_or_create(
+            key="data_quality.min_hourly_cases",
+            defaults={
+                "name": "小时单箱统计下限",
+                "value": Decimal("5"),
+                "unit": "标箱",
+                "group": "数据质量",
+            },
+        )
+        day = datetime(2026, 11, 20).date()
+        meter = EnergyMeter.objects.create(
+            code="E-THRESH", name="阈值测试表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=self.line, gateway=self.gw,
+            slave=21, register=1000,
+        )
+        # 08 点正常（10 箱 / 25 kWh）；09 点电眼误触发（1 箱）；10 点正常停产（均为 0）
+        for hour, cases, kwh in ((8, "10", "25"), (9, "1", "25"), (10, "0", "0")):
+            ProductionCaseHourly.objects.create(
+                line=self.line, stat_date=day, stat_hour=hour,
+                standard_cases=Decimal(cases),
+            )
+            EnergyHourly.objects.create(
+                meter=meter, line=self.line, energy_type=meter.energy_type,
+                stat_date=day, stat_hour=hour,
+                consumption=Decimal(kwh), quality=EnergyHourly.Q_OK,
+            )
+        res = self._api(
+            "get", "/api/energy/range",
+            {
+                "date": "2026-11-20", "granularity": "hour", "scope": "line",
+                "line": self.line.line_code, "kind": "elec", "workshop": f"BWS-{self.b_ws.id}",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        # 生产日窗口是 06:00 → 次日 05:59，08 / 09 / 10 点分别落在索引 2 / 3 / 4
+        units = body["unitConsumption"]["values"]
+        self.assertEqual(units[2], 2.5)
+        self.assertIsNone(units[3], "1 箱低于下限 5，该小时不参与单耗统计")
+        self.assertEqual(units[4], 0.0, "成功采到的 0 要显示 0，不是 --")
+
     def test_同一点位被同产线多个设备勾选只计一次(self):
         device2 = ProductionBindingDevice.objects.create(
             type=self.b_type, name="一线灌装备份", line=self.line, counts_output=True

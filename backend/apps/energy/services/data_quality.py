@@ -9,9 +9,11 @@ from ..models import EnergyReviewLog, SystemParam
 
 DEFAULT_REVIEW_HOUR = 11.0
 DEFAULT_DEVIATION_MINUTES = 10
+DEFAULT_MIN_HOURLY_CASES = 0.0
 
 PARAM_REVIEW_HOUR = "data_quality.review_hour"
 PARAM_DEVIATION_MINUTES = "data_quality.deviation_minutes"
+PARAM_MIN_HOURLY_CASES = "data_quality.min_hourly_cases"
 
 
 def _number(key: str, default: float) -> float:
@@ -19,6 +21,15 @@ def _number(key: str, default: float) -> float:
     if row is None or row.value is None:
         return default
     return float(row.value)
+
+
+def min_hourly_cases() -> float:
+    """小时单箱统计下限（标箱）：低于该值的小时不参与单耗统计。
+
+    停产时有人经过电眼会让个别小时多出 1—2 箱，单耗被除成异常大值。
+    `0` 表示不启用（默认），由现场在「系统参数」页按最小正常小时产量填写。
+    """
+    return max(0.0, _number(PARAM_MIN_HOURLY_CASES, DEFAULT_MIN_HOURLY_CASES))
 
 
 def deviation_minutes() -> int:

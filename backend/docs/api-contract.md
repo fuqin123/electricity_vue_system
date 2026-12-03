@@ -294,6 +294,7 @@
 | :--- | :--- | :--- | :--- |
 | `data_quality.review_hour` | 11 | 时 | 每天异常时段复核时刻，可含小数（11.5=11:30） |
 | `data_quality.deviation_minutes` | 10 | 分钟 | 端点/区间时长允许偏差；范围内视为正常，超出仍保留数值并生成复核告警 |
+| `data_quality.min_hourly_cases` | 0 | 标箱 | 小时单箱统计下限（v1.8.8）：低于该值的小时不参与单耗统计（防停产时电眼误触发）；0 = 不启用 |
 
 ### 3.5) `GET/PUT/DELETE /api/admin/standard-units` 标准单耗（v1.7.0）
 
