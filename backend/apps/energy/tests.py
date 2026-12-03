@@ -5099,6 +5099,29 @@ class CostWaterTests(TestCase):
         )
         self.assertFalse(cost_water_service.if_due(due))
 
+    def test_手动补采接口重新拉取并入库(self):
+        """v1.8.8：11:30 接口还没数据时，后台可手动补采（不改定时任务）。"""
+        with mock.patch.object(
+            cost_water_service, "fetch_payload", return_value=self._payload()
+        ) as fetch:
+            res = Client().post("/api/admin/cost-water/collect")
+        self.assertEqual(res.status_code, 200, res.content)
+        fetch.assert_called_once()
+        body = res.json()
+        self.assertEqual(body["date"], "2026-12-01")
+        self.assertEqual(body["costWaterT"], 2956.394)
+        self.assertTrue(CostWaterDaily.objects.filter(stat_date=self.DAY).exists())
+
+    def test_手动补采失败返回可读错误(self):
+        with mock.patch.object(
+            cost_water_service,
+            "fetch_payload",
+            side_effect=cost_water_service.CostWaterError("接口暂无数据"),
+        ):
+            res = Client().post("/api/admin/cost-water/collect")
+        self.assertEqual(res.status_code, 502)
+        self.assertIn("接口暂无数据", res.content.decode())
+
     def test_水单耗扣成本水并按kg每箱计算(self):
         """v1.8.8：水单耗 = (总用水量 − 成本水) × 1000 ÷ 标箱。"""
         ProductionCaseHourly.objects.create(

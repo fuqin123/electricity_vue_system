@@ -48,6 +48,8 @@ _ADMIN_ROUTES = [
     ("alarms", api.admin_alarms, "admin-alarms"),
     ("alarms/<int:pk>/ack", api.admin_alarm_ack, "admin-alarm-ack"),
     ("params", api.admin_params, "admin-params"),
+    # 成本水手动补采（v1.8.8）：外部接口 11:30 未返回数据时的一次性补采入口
+    ("cost-water/collect", api.admin_cost_water_collect, "admin-cost-water-collect"),
     # 视频监控配置（v1.7.5）：网关 IP / 端口 + 各产线 RTSP 源
     ("video-config", api.admin_video_config, "admin-video-config"),
     ("params/<int:pk>", api.admin_param_detail, "admin-param-detail"),

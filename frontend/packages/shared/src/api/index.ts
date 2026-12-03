@@ -503,6 +503,14 @@ export const adminApi = {
     return request<AdminOverview>('/api/admin/overview');
   },
 
+  /**
+   * 手动补采成本水（v1.8.8）：外部接口没有日期参数，重新拉取它当前提供的那一天
+   * （正常为上一自然日）。用于 11:30 定时拉取时接口尚未返回数据的场景。
+   */
+  async collectCostWater(): Promise<CostWaterCollectResult> {
+    return request<CostWaterCollectResult>('/api/admin/cost-water/collect', { method: 'POST' });
+  },
+
   /* ── 系统管理（后端未实现，仍用演示数据）── */
   async getUsers(query: PageQuery = { page: 1, pageSize: 10 }): Promise<PageResult<SysUser>> {
     if (!useApi('admin.users')) return delay(page(mockUsers(), query));
@@ -1427,6 +1435,17 @@ export interface CostWaterResult {
   rows: CostWaterRow[];
   /** 最近一个有成本水数据的日期（三张卡用）；全无 → null */
   latest: CostWaterRow | null;
+}
+
+/** 手动补采成本水的返回（v1.8.8）：接口无日期参数，返回它当前提供的那一天 */
+export interface CostWaterCollectResult {
+  date: string;
+  costWaterT: number;
+  workshop: string;
+  recordCount: number;
+  nonZeroCount: number;
+  message: string;
+  fetchedAt: string;
 }
 
 /** 水 / 汽单耗（v1.8.8）：water 已扣成本水，单位 kg/箱 */

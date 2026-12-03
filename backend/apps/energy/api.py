@@ -57,7 +57,7 @@ from django.db.models import Count, Max, Prefetch, Sum
 from django.http import HttpRequest, JsonResponse
 from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_http_methods
+from django.views.decorators.http import require_GET, require_POST, require_http_methods
 
 from eep import conf
 
@@ -1291,6 +1291,33 @@ def cost_water(request: HttpRequest) -> JsonResponse:
     if (end - start).days > 366:
         start = end - timedelta(days=366)
     return json_ok(CW.daily_series(start, end))
+
+
+@csrf_exempt
+@require_POST
+def admin_cost_water_collect(request: HttpRequest) -> JsonResponse:
+    """手动补采成本水（v1.8.8）。
+
+    外部接口没有日期参数，永远返回「它当前提供的那一天」（正常是上一自然日）。
+    定时任务 11:30 后拉取；若那时接口尚未返回数据，可在后台手动再拉一次。
+
+    ⚠ 不改变定时任务的行为与频率，这里只是一次性的补采入口。
+    """
+    try:
+        obj = CW.fetch_and_store()
+    except CW.CostWaterError as exc:
+        return json_err(str(exc), status=502, code="COST_WATER_FETCH_FAILED")
+    return json_ok(
+        {
+            "date": obj.stat_date.isoformat(),
+            "costWaterT": float(obj.total_water_usage),
+            "workshop": obj.workshop,
+            "recordCount": obj.record_count,
+            "nonZeroCount": obj.non_zero_count,
+            "message": obj.meta_msg,
+            "fetchedAt": obj.updated_at.isoformat(),
+        }
+    )
 
 
 @require_GET

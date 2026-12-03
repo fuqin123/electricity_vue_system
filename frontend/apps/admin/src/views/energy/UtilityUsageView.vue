@@ -17,7 +17,7 @@
 import { computed, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { ElMessage } from 'element-plus';
-import { energyApi, energyModel, int, type CostWaterResult, type UnitConsumptionResult, type PageQuery, type PageResult } from '@eep/shared';
+import { adminApi, energyApi, energyModel, int, type CostWaterResult, type UnitConsumptionResult, type PageQuery, type PageResult } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
@@ -80,6 +80,7 @@ const unitMode = computed(() => !isSteam.value && mode.value === 'unit');
 const specialMode = computed(() => costMode.value || unitMode.value);
 const costWater = ref<CostWaterResult | null>(null);
 const costLoading = ref(false);
+const collecting = ref(false);
 const costLatest = computed(() => costWater.value?.latest ?? null);
 const costRows = computed(() => [...(costWater.value?.rows ?? [])].reverse());
 const costOption = computed(() => (costWater.value ? costWaterOption(costWater.value.rows) : null));
@@ -186,6 +187,24 @@ async function loadUnit() {
     unitData.value = null;
   } finally {
     unitLoading.value = false;
+  }
+}
+
+/**
+ * 手动补采成本水（v1.8.8）：外部接口没有日期参数，重新拉取它当前提供的那一天。
+ * 用于 11:30 定时拉取时接口尚未返回数据的情况；不改动定时任务。
+ */
+async function collectCostWater() {
+  collecting.value = true;
+  try {
+    const res = await adminApi.collectCostWater();
+    ElMessage.success(`已补采 ${res.date} 成本水 ${res.costWaterT.toFixed(3)} t`);
+    if (costMode.value) await loadCostWater();
+    else if (unitMode.value) await loadUnit();
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  } finally {
+    collecting.value = false;
   }
 }
 
@@ -301,6 +320,15 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         <span v-else-if="unitMode" class="query__hint">
           水单耗 =（总用水量 − 成本水）× 1000 ÷ 标箱 · 仅日粒度
         </span>
+        <el-button
+          v-if="specialMode"
+          size="small"
+          :loading="collecting"
+          title="外部接口无日期参数，重新拉取它当前提供的一天（通常为昨日）"
+          @click="collectCostWater"
+        >
+          手动补采成本水
+        </el-button>
       </div>
       <div class="query__row">
         <span class="query__label">起止时间</span>
