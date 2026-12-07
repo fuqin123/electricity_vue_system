@@ -105,7 +105,7 @@ const unitRows = computed(() => {
         label,
         usage,
         cost,
-        net: usage === null || cost === null ? null : usage - cost,
+        net: usage === null || cost === null ? null : round3(usage - cost),
         output: d.outputCases[i] ?? null,
         unit: d.unitKg[i] ?? null
       };
@@ -119,7 +119,7 @@ const unitNetValues = computed<(number | null)[]>(() => {
     const usage = d.usageT[i] ?? null;
     const cost = d.costWaterT[i] ?? null;
     // 减法可能带出浮点尾巴（如 100.10000000000001），统一收到 3 位小数
-    return usage === null || cost === null ? null : Math.round((usage - cost) * 1000) / 1000;
+    return usage === null || cost === null ? null : round3(usage - cost);
   });
 });
 const unitNetTotal = computed(() => sumNullable(unitNetValues.value));
@@ -139,9 +139,14 @@ const unitEmpty = computed(
   () => unitMode.value && !unitLoading.value && (unitData.value?.labels.length ?? 0) === 0
 );
 
+/** 浮点计算结果最多保留 3 位小数（v1.8.8 全站统一） */
+function round3(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}
+
 function sumNullable(values: (number | null)[] | undefined): number | null {
   if (!values || !values.some((v) => v !== null)) return null;
-  return values.reduce<number>((a, v) => a + (v ?? 0), 0);
+  return round3(values.reduce<number>((a, v) => a + (v ?? 0), 0));
 }
 
 function fmtCost(v: number | null | undefined): string {

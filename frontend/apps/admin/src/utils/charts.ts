@@ -626,7 +626,8 @@ export function costWaterOption(rows: CostWaterRow[]): EChartsOption {
         arr.forEach((p) => {
           if (p.value === null || p.value === undefined) return;
           const u = p.seriesName.includes("利用率") ? "%" : " t";
-          s += `${p.marker}${p.seriesName}：<b>${p.value}</b>${u}<br>`;
+          // 计算得到的浮点数最多保留 3 位小数（v1.8.8 全站统一）
+          s += `${p.marker}${p.seriesName}：<b>${Number(p.value).toFixed(3)}</b>${u}<br>`;
         });
         return s;
       },

@@ -155,7 +155,8 @@ def _total_water_map(start: date_cls, end: date_cls) -> dict[date_cls, float]:
         if day < start or day > end:
             continue
         by_day[day] = by_day.get(day, 0.0) + float(consumption or 0)
-    return by_day
+    # 浮点累加可能带出 0.0000000001 之类的尾巴，统一最大保留 3 位小数
+    return {d: round(v, 3) for d, v in by_day.items()}
 
 
 def _utilization(cost: float | None, total: float | None) -> float | None:
@@ -180,7 +181,7 @@ def daily_series(start: date_cls, end: date_cls) -> dict:
     while cursor <= end:
         cost = cost_rows.get(cursor)
         total = totals.get(cursor)
-        cost_t = float(cost.total_water_usage) if cost is not None else None
+        cost_t = round(float(cost.total_water_usage), 3) if cost is not None else None
         if total is not None or cost_t is not None:
             rows.append(
                 {
