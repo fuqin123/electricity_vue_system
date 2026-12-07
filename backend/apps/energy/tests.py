@@ -4782,6 +4782,50 @@ class PlcProductionTests(TestCase):
             "页面显示产量取标箱数",
         )
 
+    def test_低于统计下限的小时箱数按0入库(self):
+        """v1.8.8：低于系统参数下限的小时箱数直接写 0，避免电眼误触污染统计。"""
+        SystemParam.objects.update_or_create(
+            key="data_quality.min_hourly_cases",
+            defaults={
+                "name": "小时单箱统计下限",
+                "value": Decimal("5"),
+                "unit": "标箱",
+                "group": "数据质量",
+            },
+        )
+        self.point.enabled = False
+        self.point.save(update_fields=["enabled"])
+        bottle = PlcPoint.objects.create(
+            code="P-TH-B", name="阈值瓶数", device=self.device, role=PlcPoint.ROLE_BOTTLE,
+            sim_base=0, sim_rate=24, unit="瓶",
+        )
+        case = PlcPoint.objects.create(
+            code="P-TH-C", name="阈值箱数", device=self.device, role=PlcPoint.ROLE_CASE,
+            sim_base=0, sim_rate=2, unit="箱",
+        )
+        spec = PlcPoint.objects.create(
+            code="P-TH-ML", name="阈值规格", device=self.device, role=PlcPoint.ROLE_SPEC,
+            sim_base=330, sim_rate=0, unit="ml",
+        )
+        for p in (bottle, case, spec):
+            ProductionBindingAssignment.objects.create(device=self.b_device, point=p)
+        StandardCaseRule.objects.create(in_count=12, ml=330, factor=Decimal("1"))
+
+        t1 = datetime(2026, 11, 20, 10, 0, 0)
+        t2 = t1 + timedelta(hours=1)
+        plc_service.collect_device(self.device, now=t1, force_simulated=True)
+        plc_service.collect_device(self.device, now=t2, force_simulated=True)
+
+        row = ProductionCaseHourly.objects.get(
+            line=self.line, stat_date=t1.date(), stat_hour=10
+        )
+        self.assertEqual(row.standard_cases, Decimal("0"), "2 箱 < 下限 5，按 0 入库")
+        self.assertEqual(
+            ProductionHourly.objects.get(line=self.line, stat_date=t1.date(), stat_hour=10).output,
+            Decimal("0"),
+            "页面显示产量同样为 0",
+        )
+
     def test_PLC历史读数返回原始值与本小时差值(self):
         # v1.8.4：小时差值 = 本小时最后一条 − 上一小时最后一条成功读数
         PlcReading.objects.create(point=self.point, collect_time=datetime(2026, 11, 20, 9, 55), value=Decimal("880"))
@@ -4950,6 +4994,47 @@ class PlcProductionTests(TestCase):
         self.assertIsNone(units[3], "1 箱低于下限 5，该小时不参与单耗统计")
         self.assertEqual(units[4], 0.0, "成功采到的 0 要显示 0，不是 --")
 
+    def test_日粒度选产线时低于下限的产量不参与单耗(self):
+        """v1.8.8：日粒度 + 单条产线，产量低于下限时同样不计算单耗。"""
+        SystemParam.objects.update_or_create(
+            key="data_quality.min_hourly_cases",
+            defaults={
+                "name": "小时单箱统计下限",
+                "value": Decimal("100"),
+                "unit": "标箱",
+                "group": "数据质量",
+            },
+        )
+        day = datetime(2026, 11, 20).date()
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=day, stat_hour=8,
+            standard_cases=Decimal("11"),
+        )
+        meter = EnergyMeter.objects.create(
+            code="E-DAY-THRESH", name="日粒度阈值表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=self.line, gateway=self.gw,
+            slave=22, register=1000,
+        )
+        EnergyHourly.objects.create(
+            meter=meter, line=self.line, energy_type=meter.energy_type,
+            stat_date=day, stat_hour=8, consumption=Decimal("25"),
+            quality=EnergyHourly.Q_OK,
+        )
+        res = self._api(
+            "get", "/api/energy/range",
+            {
+                "date": "2026-11-20", "granularity": "day", "scope": "line",
+                "line": self.line.line_code, "kind": "elec", "workshop": f"BWS-{self.b_ws.id}",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["production"]["values"], [11.0])
+        self.assertEqual(
+            body["unitConsumption"]["values"], [None],
+            "11 箱 < 下限 100，日粒度也不应计算单耗",
+        )
+
     def test_同一点位被同产线多个设备勾选只计一次(self):
         device2 = ProductionBindingDevice.objects.create(
             type=self.b_type, name="一线灌装备份", line=self.line, counts_output=True
@@ -5108,7 +5193,7 @@ class CostWaterTests(TestCase):
             },
         }
 
-    def test_成本水入库与利用率按自然日计算(self):
+    def test_成本水入库与利用率按生产日计算(self):
         obj = cost_water_service.store_payload(self._payload())
         self.assertEqual(obj.stat_date, self.DAY)
         self.assertEqual(obj.total_water_usage, Decimal("2956.394"))
@@ -5131,6 +5216,33 @@ class CostWaterTests(TestCase):
         body = res.json()
         self.assertEqual(body["factor"], 0.65)
         self.assertEqual(body["rows"][0]["costWaterT"], 2956.394)
+
+    def test_成本水总用水量按生产日6点到次日6点计算(self):
+        """v1.8.8：成本水页的总用水量与用量计量一致，按生产日 06:00—次日 06:00。"""
+        EnergyHourly.objects.filter(meter=self.meter).delete()
+        for h in range(6):
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=self.DAY, stat_hour=h,
+                consumption=Decimal("10"), quality=EnergyHourly.Q_OK,
+            )
+        for h in range(6, 24):
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=self.DAY, stat_hour=h,
+                consumption=Decimal("1"), quality=EnergyHourly.Q_OK,
+            )
+        for h in range(6):
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=self.DAY + timedelta(days=1), stat_hour=h,
+                consumption=Decimal("100"), quality=EnergyHourly.Q_OK,
+            )
+        cost_water_service.store_payload(self._payload())
+        data = cost_water_service.daily_series(self.DAY, self.DAY)
+        # 06:00—次日 06:00 = 18 小时 × 1 + 6 小时 × 100 = 618；
+        # 若仍按自然日 00:00—24:00 会得到 6×10 + 18×1 = 78。
+        self.assertEqual(data["rows"][0]["totalWaterT"], 618.0)
 
     def test_11点30后才拉取且昨日已采则跳过(self):
         before = datetime(2026, 12, 2, 11, 29)

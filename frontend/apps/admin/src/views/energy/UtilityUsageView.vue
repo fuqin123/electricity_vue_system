@@ -23,7 +23,7 @@ import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
-import { closedHourText, defaultRangeFor, usageQuickSpans, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
+import { closedHourText, defaultRangeFor, usageQuickStart, useEnergyUsage, type UsageRow } from '@/utils/energyUsage';
 import { costWaterOption, unitConsumptionOption } from '@/utils/charts';
 import { notImplemented } from '@/utils/pending';
 
@@ -62,13 +62,13 @@ const {
 
 const router = useRouter();
 const isSteam = computed(() => props.energy === 'steam');
-// v1.8.8：水页只看小时用量，单耗在「水单耗」模式里看；汽页保持原来的用量+产量+单耗
+// v1.8.8：水页用量模式只展示用量（产量/单耗在「水单耗」模式里看），但保留小时 / 日 / 月粒度；
+// 汽页展示用量 + 产量 + 单耗
 if (!isSteam.value) {
   granularity.value = 'hour';
   showOutput.value = false;
   showUnit.value = false;
 }
-const QUICK = usageQuickSpans();
 
 /* ── 成本水利用率（v1.8.8，仅水页面）───────────────────
  * 成本水来自外部接口，只有每日一个数；因此这里固定日粒度，
@@ -234,15 +234,7 @@ function reload() {
   else void load();
 }
 
-function applyQuick(hours: number, gran: 'hour' | 'day' | 'month') {
-  // 先切粒度（触发默认区间），再用快捷区间覆盖，顺序不能反。
-  granularity.value = gran;
-  // 终点取「最后一个已结算整点」：小时用量要等整点过后才算得出（v1.4.4）
-  range.value = [usageQuickStart(hours), closedHourText()];
-  void load();
-}
-
-/** 汽页粒度切换：先套用该粒度的默认区间，再查询 */
+/** 粒度切换：先套用该粒度的默认区间（日=当月、月=近12个月），再查询 */
 function onGranularityChange(g: 'hour' | 'day' | 'month') {
   granularity.value = g;
   range.value = defaultRangeFor(g);
@@ -344,14 +336,12 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
           style="width: 380px"
         />
         <template v-if="!specialMode">
-          <template v-if="isSteam">
-            <span class="query__label">粒度</span>
-            <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
-              <el-radio-button value="hour">小时</el-radio-button>
-              <el-radio-button value="day">日</el-radio-button>
-              <el-radio-button value="month">月</el-radio-button>
-            </el-radio-group>
-          </template>
+          <span class="query__label">粒度</span>
+          <el-radio-group v-model="granularity" size="small" @change="onGranularityChange">
+            <el-radio-button value="hour">小时</el-radio-button>
+            <el-radio-button value="day">日</el-radio-button>
+            <el-radio-button value="month">月</el-radio-button>
+          </el-radio-group>
           <!-- 三级联动：车间 → 用能类型 → 计量点（v1.5.2） -->
           <span class="query__label">车间</span>
           <el-select
@@ -394,17 +384,6 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
             <el-option v-for="n in g.items" :key="n.value" :label="n.label" :value="n.value" />
           </el-option-group>
         </el-select>
-        <el-button-group>
-          <el-button v-for="q in QUICK" :key="q.label" size="small" @click="applyQuick(q.hours, q.gran)">
-            {{ q.label }}
-          </el-button>
-        </el-button-group>
-        <template v-if="isSteam">
-          <span class="query__label">显示</span>
-          <el-checkbox v-model="showUsage" size="small" @change="load">用量</el-checkbox>
-          <el-checkbox v-model="showOutput" size="small" @change="load">产量</el-checkbox>
-          <el-checkbox v-model="showUnit" size="small" @change="load">单耗</el-checkbox>
-        </template>
         </template>
         <el-button
           type="primary"
@@ -468,7 +447,7 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         unit="t"
         color="#387bff"
         :loading="costLoading"
-        :foot="costLatest ? `${costLatest.date} · 本系统水表自然日合计` : '暂无数据'"
+        :foot="costLatest ? `${costLatest.date} · 本系统水表生产日合计（06:00—次日 06:00）` : '暂无数据'"
       />
       <StatCard
         label="成本水用量"
@@ -620,7 +599,7 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         <div class="card-head">
           <span>成本水日明细</span>
           <span class="card-head__note">
-            总用水量取本系统水表自然日合计 · 成本水取外部接口 · 缺数显示 <code>--</code>
+            总用水量取本系统水表生产日合计（06:00—次日 06:00） · 成本水取外部接口 · 缺数显示 <code>--</code>
           </span>
         </div>
       </template>

@@ -34,6 +34,7 @@ from ..models import (
     ProductionLine,
     StandardCaseRule,
 )
+from . import data_quality as DQ
 
 logger = logging.getLogger(__name__)
 
@@ -358,6 +359,12 @@ def collect_device(
             counter_row.save()
 
             standard_cases = _round_cases(counter_row.cases * factor)
+            # v1.8.8：低于系统参数「小时单箱统计下限」的箱数按 0 写入。
+            # 停产时有人经过电眼会让这个小时多出 1—2 箱，留着会污染单耗统计；
+            # 阈值 0 = 不启用。
+            threshold = DQ.min_hourly_cases()
+            if threshold > 0 and Decimal(0) < standard_cases < Decimal(str(threshold)):
+                standard_cases = Decimal(0)
             ProductionCaseHourly.objects.update_or_create(
                 line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
                 defaults={

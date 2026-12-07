@@ -193,10 +193,6 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
             <el-option v-for="n in g.items" :key="n.value" :label="n.label" :value="n.value" />
           </el-option-group>
         </el-select>
-        <span class="query__label">显示</span>
-        <el-checkbox v-model="showUsage" size="small" @change="load">用量</el-checkbox>
-        <el-checkbox v-model="showOutput" size="small" @change="load">产量</el-checkbox>
-        <el-checkbox v-model="showUnit" size="small" @change="load">单耗</el-checkbox>
         <el-button-group>
           <el-button
             v-for="q in QUICK"

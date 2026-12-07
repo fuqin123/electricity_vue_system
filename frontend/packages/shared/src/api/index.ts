@@ -1413,7 +1413,7 @@ export interface DashboardResult {
   cadence?: string;
 }
 
-/** 成本水每日行（v1.8.8）：总用水量取本系统水表自然日合计，成本水取外部接口 */
+/** 成本水每日行（v1.8.8）：总用水量取本系统水表生产日（06:00—次日 06:00）合计，成本水取外部接口 */
 export interface CostWaterRow {
   date: string;
   /** 本系统水表在同一自然日的合计（t）；缺数 → null */

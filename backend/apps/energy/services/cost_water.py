@@ -10,8 +10,8 @@
 口径（与现场确认）：
   · 接口每天 11:00 更新**上一自然日**的数据 → 采集任务 11:30 拉取；
   · 成本水用量 = 接口的 `total_water_usage`；
-  · 总用水量 = 本系统启用中的水表在同一**自然日 00:00—24:00** 的小时用量合计
-    （不按生产日切，避免与对方自然日数据错位）；
+  · 总用水量 = 本系统启用中的水表在**同一生产日 06:00—次日 06:00** 的小时用量合计
+    （v1.8.8 起与用量计量统一，不再按自然日切分）；
   · 水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%，总用水量缺失 / ≤0 时为 None。
 
 ⚠ 只有每日数据，页面只提供「日」粒度；不要把它塞进小时/月序列。
@@ -25,10 +25,8 @@ import os
 import urllib.error
 import urllib.request
 from datetime import date as date_cls
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
-
-from django.db.models import Sum
 
 from ..models import CostWaterDaily, EnergyHourly, EnergyMeter, EnergyType
 from . import business_day as B
@@ -135,28 +133,29 @@ def if_due(now: datetime) -> bool:
     ).exists()
 
 
-def _total_water_map(start: date_cls, end: date_cls) -> dict[date_cls, float | None]:
-    """本系统水表按**自然日**的用量合计（缺数不补 0，没有记录 = None）。"""
+def _total_water_map(start: date_cls, end: date_cls) -> dict[date_cls, float]:
+    """本系统水表按**生产日**（06:00—次日 06:00）的用量合计。
+
+    v1.8.8：成本水页与用量计量统一按生产日切分，不再用自然日 00:00—24:00。
+    缺数不补 0：某个生产日没有任何可信小时 → 不出现在 map 里（调用方按 None 处理）。
+    """
     meters = list(
         EnergyMeter.objects.filter(energy_type__type_code=EnergyType.WATER, enabled=True)
     )
     if not meters:
         return {}
-    win_start = datetime.combine(start, time.min)
-    win_end = datetime.combine(end + timedelta(days=1), time.min)
-    rows = (
-        EnergyHourly.objects.filter(
-            B.hour_q(win_start, win_end),
-            meter__in=meters,
-            quality__in=EnergyHourly.SUMMABLE,
-        )
-        .values("stat_date")
-        .annotate(t=Sum("consumption"))
-    )
-    return {
-        r["stat_date"]: (float(r["t"]) if r["t"] is not None else None)
-        for r in rows
-    }
+    rows = EnergyHourly.objects.filter(
+        B.hour_q(B.day_start(start), B.day_end(end)),
+        meter__in=meters,
+        quality__in=EnergyHourly.SUMMABLE,
+    ).values_list("stat_date", "stat_hour", "consumption")
+    by_day: dict[date_cls, float] = {}
+    for stat_date, stat_hour, consumption in rows:
+        day = B.day_of_hour(stat_date, stat_hour)
+        if day < start or day > end:
+            continue
+        by_day[day] = by_day.get(day, 0.0) + float(consumption or 0)
+    return by_day
 
 
 def _utilization(cost: float | None, total: float | None) -> float | None:
@@ -166,7 +165,11 @@ def _utilization(cost: float | None, total: float | None) -> float | None:
 
 
 def daily_series(start: date_cls, end: date_cls) -> dict:
-    """按自然日返回「总用水量 / 成本水用量 / 水利用率」。"""
+    """按生产日返回「总用水量 / 成本水用量 / 水利用率」。
+
+    成本水行按外部接口的 `data.date` 落库；这里用同一个日期作为生产日键，
+    总用水量则取该生产日 06:00—次日 06:00 的水表合计。
+    """
     totals = _total_water_map(start, end)
     cost_rows = {
         r.stat_date: r

@@ -602,7 +602,7 @@ export function unitConsumptionOption(
 /**
  * 成本水日用量与水利用率（v1.8.8）。
  *
- * 两根柱：总用水量（本系统水表自然日合计）/ 成本水用量（外部接口）；
+ * 两根柱：总用水量（本系统水表生产日 06:00—次日 06:00 合计）/ 成本水用量（外部接口）；
  * 一条线：水利用率（%）。只有日粒度，缺数留空，不补 0。
  */
 export function costWaterOption(rows: CostWaterRow[]): EChartsOption {

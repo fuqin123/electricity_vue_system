@@ -296,20 +296,27 @@ def _unit_consumption(
     return values, f"{'kg' if to_kg else usage_unit}/{production_unit}"
 
 
-def _suppress_low_hourly_output(
-    units: list[float | None], production: list[float | None]
+def _suppress_low_output(
+    units: list[float | None],
+    production: list[float | None],
+    production_unit: str,
 ) -> list[float | None]:
-    """小时产量低于系统参数下限时，该小时不参与单耗统计（v1.8.8）。
+    """产量低于系统参数下限时，该桶不参与单耗统计（v1.8.8）。
 
-    停产时有人经过电眼会让个别小时多出 1—2 箱，除出来的单耗明显异常。
+    停产时有人经过电眼会让个别小时 / 单日多出 1—2 箱，除出来的单耗明显异常。
     这里只隐藏「单耗」，产量与用量的原始值照常显示 —— 成功采到的 0
     仍要正确呈现，不能因为过滤而变成 `--`。
+
+    · 小时、日、月粒度都适用：日粒度选单条产线时同样可能出现极小产量；
+    · 只对「标箱」口径生效；产量退回瓶数时无法与标箱阈值比较，不处理。
     """
+    if production_unit != "标箱":
+        return units
     threshold = DQ.min_hourly_cases()
     if threshold <= 0:
         return units
     return [
-        # 只过滤「有产出但明显偏小」的小时；产量与用量都为 0 的正常停产
+        # 只过滤「有产出但明显偏小」的桶；产量与用量都为 0 的正常停产
         # 已在 _unit_consumption 里得到 0，不能被当成异常抹成 None。
         None if (o is not None and 0 < o < threshold) else u
         for u, o in zip(units, production)
@@ -983,8 +990,7 @@ def usage_range(
         unit_values, unit_name = _unit_consumption(
             primary_vals or [None] * len(prod_values), prod_values, primary_unit, prod_unit
         )
-        if granularity == "hour":
-            unit_values = _suppress_low_hourly_output(unit_values, prod_values)
+        unit_values = _suppress_low_output(unit_values, prod_values, prod_unit)
         production = {
             "values": prod_values,
             "unit": prod_unit,
@@ -1132,8 +1138,7 @@ def usage_range(
     unit_values, unit_name = _unit_consumption(
         usage_values or [None] * len(prod_values), prod_values, "kWh", prod_unit
     )
-    if granularity == "hour":
-        unit_values = _suppress_low_hourly_output(unit_values, prod_values)
+    unit_values = _suppress_low_output(unit_values, prod_values, prod_unit)
     production = {
         "values": prod_values,
         "unit": prod_unit,
