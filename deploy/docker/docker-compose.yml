@@ -53,7 +53,7 @@ x-settings-mount: &eep-settings-mount
 # 后端与采集器共用同一镜像、同一套连接参数，只差跑什么命令。
 # 不放 container_name / volumes / depends_on，避免上面那个覆盖陷阱。
 x-backend-base: &eep-backend-base
-  image: eep-backend:${EEP_VERSION:-1.8.8}
+  image: eep-backend:${EEP_VERSION:-1.9.0}
   build:
     context: ../..
     dockerfile: deploy/docker/Dockerfile.backend
@@ -71,7 +71,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/docker/Dockerfile
-    image: eep-frontend:${EEP_VERSION:-1.8.8}
+    image: eep-frontend:${EEP_VERSION:-1.9.0}
     container_name: eep-frontend
     restart: unless-stopped
     ports:
@@ -140,6 +140,8 @@ services:
         # 成本水（v1.8.8）：外部接口每天 11:00 更新昨日数据，这里 11:30 后拉取一次；
         # --if-due 保证当天成功过就不再请求，失败则下一轮自动重试
         python manage.py collect_cost_water --if-due || true
+        # 飞书异常通知（v1.9.0）：上一个整点小时无产量但用电/用水/用汽超阈值时提醒
+        python manage.py check_feishu_alerts || true
         # 之后**每一轮都对齐到下一个 interval 刻度**（整 5 分钟）。
         # 同一份代码下：测试环境 hourly_offset_seconds=600 会在 :10 采；
         # 生产保持原偏移、每 5 分钟一轮。失败也只在下一个刻度重试；
@@ -151,6 +153,7 @@ services:
           python manage.py collect --aggregate --if-due || true
           python manage.py collect_production --if-due || true
           python manage.py collect_cost_water --if-due || true
+          python manage.py check_feishu_alerts || true
         done
     volumes:
       - *eep-settings-mount
@@ -161,6 +164,27 @@ services:
       # (1146, "Table 'eep_energy.energy_meter' doesn't exist")。
       # backend 的 HEALTHCHECK 打 /healthz，而 entrypoint 是「先 migrate+seed
       # 再 exec gunicorn」，所以 healthy 严格等价于「表已经建好了」。
+      backend:
+        condition: service_healthy
+
+  # ── 飞书长连接（v1.9.0）：接收卡片按钮回传，实时返回详情 ──────
+  # 应用 ID / 密钥 / 群聊 ID 在后台「系统管理 → 飞书通知」维护；
+  # 修改配置后重启本容器即可让长连接使用新凭据。
+  feishu:
+    <<: *eep-backend-base
+    container_name: eep-feishu
+    environment:
+      EEP_DB_HOST: ${EEP_DB_HOST:-mysql}
+      EEP_DB_PORT: "${EEP_DB_PORT:-3306}"
+      EEP_AUTO_MIGRATE: "false"
+      EEP_AUTO_SEED: "false"
+    healthcheck:
+      disable: true
+    command: ["python", "manage.py", "feishu_ws"]
+    volumes:
+      - *eep-settings-mount
+      - eep-feishu-logs:/app/logs
+    depends_on:
       backend:
         condition: service_healthy
 
@@ -318,6 +342,8 @@ volumes:
   eep-collector-logs:
     driver: local
   eep-review-logs:
+    driver: local
+  eep-feishu-logs:
     driver: local
   eep-rollup-logs:
     driver: local

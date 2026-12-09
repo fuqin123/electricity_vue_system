@@ -1708,3 +1708,134 @@ class ProductionBindingAssignment(models.Model):
 
     def __str__(self) -> str:
         return f"{self.device_id}→{self.point_id}"
+
+
+class FeishuConfig(models.Model):
+    """飞书应用配置（v1.9.0）—— 单例，id=1。
+
+    应用 ID / 密钥 / 群聊 ID 由后台「系统管理 → 飞书通知」维护；
+    `enabled` 控制是否发送异常通知，阈值用于「无产量但有能耗」的判断。
+    """
+
+    app_id = models.CharField("应用 ID", max_length=128, blank=True, default="")
+    app_secret = models.CharField("应用密钥", max_length=256, blank=True, default="")
+    chat_id = models.CharField("群聊 ID", max_length=128, blank=True, default="")
+    enabled = models.BooleanField("开启异常通知", default=False)
+    electric_threshold = models.DecimalField(
+        "产线无产量用电阈值(kWh)", max_digits=14, decimal_places=3, default=0
+    )
+    water_threshold = models.DecimalField(
+        "无产量用水阈值(t)", max_digits=14, decimal_places=3, default=0
+    )
+    steam_threshold = models.DecimalField(
+        "无产量用汽阈值(t)", max_digits=14, decimal_places=3, default=0
+    )
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+    updated_by = models.CharField("更新人", max_length=32, blank=True, default="")
+
+    class Meta:
+        db_table = "feishu_config"
+        verbose_name = "飞书通知配置"
+        verbose_name_plural = "飞书通知配置"
+
+    def __str__(self) -> str:
+        return f"飞书通知 {'开启' if self.enabled else '关闭'} · 群 {self.chat_id or '--'}"
+
+    @classmethod
+    def load(cls) -> "FeishuConfig | None":
+        return cls.objects.order_by("id").first()
+
+
+class EnergyUser(models.Model):
+    """通知联系人 / 用户线别绑定（v1.9.0）。
+
+    ⚠ 这不是登录账号：现场登录必须走统一身份认证（SSO）。本表只维护
+      「谁负责哪条产线」以及飞书 open_id，用于异常通知时 @ 对应负责人。
+    """
+
+    STATUS_ENABLED = "enabled"
+    STATUS_DISABLED = "disabled"
+    STATUS_CHOICES = [
+        (STATUS_ENABLED, "启用"),
+        (STATUS_DISABLED, "停用"),
+    ]
+
+    username = models.CharField("用户名", max_length=64, unique=True)
+    nickname = models.CharField("姓名", max_length=64, blank=True, default="")
+    feishu_open_id = models.CharField("飞书 open_id", max_length=128, blank=True, default="")
+    line = models.ForeignKey(
+        ProductionLine,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="energy_users",
+        verbose_name="绑定产线",
+    )
+    role_name = models.CharField("角色", max_length=64, blank=True, default="产线操作员")
+    phone = models.CharField("手机号", max_length=32, blank=True, default="")
+    email = models.CharField("邮箱", max_length=128, blank=True, default="")
+    status = models.CharField(
+        "状态", max_length=16, choices=STATUS_CHOICES, default=STATUS_ENABLED
+    )
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "energy_user"
+        ordering = ["line_id", "username"]
+        verbose_name = "通知联系人"
+        verbose_name_plural = "通知联系人"
+
+    def __str__(self) -> str:
+        return f"{self.nickname or self.username}（{self.line.line_code if self.line_id else '未绑定'}）"
+
+
+class FeishuAlertLog(models.Model):
+    """飞书异常通知发送记录（v1.9.0）—— 同一产线 / 能源 / 小时只发一次。"""
+
+    ENERGY_CHOICES = [
+        ("electric", "电"),
+        ("water", "水"),
+        ("steam", "汽"),
+    ]
+
+    energy = models.CharField("能源", max_length=16, choices=ENERGY_CHOICES)
+    line = models.ForeignKey(
+        ProductionLine,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="feishu_alert_logs",
+        verbose_name="产线",
+    )
+    #: 产线编码；车间级水 / 汽用固定值 WORKSHOP，保证唯一键有效
+    scope_key = models.CharField("范围键", max_length=32, blank=True, default="")
+    stat_date = models.DateField("日期")
+    stat_hour = models.PositiveSmallIntegerField("小时")
+    usage_value = models.DecimalField(
+        "用量", max_digits=18, decimal_places=3, null=True, blank=True
+    )
+    output_value = models.DecimalField(
+        "产量", max_digits=18, decimal_places=3, null=True, blank=True
+    )
+    threshold = models.DecimalField(
+        "阈值", max_digits=18, decimal_places=3, null=True, blank=True
+    )
+    message_id = models.CharField("飞书消息 ID", max_length=128, blank=True, default="")
+    note = models.CharField("说明", max_length=200, blank=True, default="")
+    sent_at = models.DateTimeField("发送时间", auto_now_add=True)
+
+    class Meta:
+        db_table = "feishu_alert_log"
+        ordering = ["-sent_at"]
+        verbose_name = "飞书通知记录"
+        verbose_name_plural = "飞书通知记录"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("energy", "scope_key", "stat_date", "stat_hour"),
+                name="uk_feishu_alert_scope_hour",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.stat_date} {self.stat_hour}时 {self.energy} {self.scope_key}"

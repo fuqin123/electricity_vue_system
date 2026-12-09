@@ -296,6 +296,20 @@
 | `data_quality.deviation_minutes` | 10 | 分钟 | 端点/区间时长允许偏差；范围内视为正常，超出仍保留数值并生成复核告警 |
 | `data_quality.min_hourly_cases` | 0 | 标箱 | 小时单箱统计下限（v1.8.8）：低于该值的小时不参与单耗统计（防停产时电眼误触发）；0 = 不启用 |
 
+### 3.4.1) 飞书通知（v1.9.0）
+
+| 方法 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| `GET/PUT` | `/api/admin/feishu-config` | 飞书应用 ID / 密钥 / 群聊 ID / 开关 / 电水汽阈值（单例）；GET 不回传密钥明文，只给 `hasSecret` |
+| `POST` | `/api/admin/feishu-test` | 发送测试卡片，验证应用与群聊配置 |
+| `GET/POST` | `/api/admin/energy-users` | 通知联系人列表 / 新增（绑定产线 + 飞书 open_id） |
+| `PUT/DELETE` | `/api/admin/energy-users/<id>` | 修改 / 删除联系人 |
+| `GET` | `/api/admin/feishu-alert-logs` | 飞书通知发送记录（最近 500 条，分页） |
+
+异常规则：采集容器每 5 分钟执行 `check_feishu_alerts`，检查上一个整点小时；
+产线无产量且用电超阈值（水 / 汽按全车间）时发送飞书卡片并 @ 该线负责人。
+卡片按钮回传由 `eep-feishu` 容器通过 `lark-oapi` 长连接处理。
+
 ### 3.5) `GET/PUT/DELETE /api/admin/standard-units` 标准单耗（v1.7.0）
 
 按「产线 + 瓶型容量」维护，一行包含电/水/汽三列；单位统一为「能源单位 / 千瓶」。

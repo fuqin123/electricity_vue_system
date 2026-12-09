@@ -73,6 +73,9 @@ from .models import (
     EnergyMeter,
     EnergyRaw,
     EnergyType,
+    EnergyUser,
+    FeishuAlertLog,
+    FeishuConfig,
     MeterBindingAssignment,
     MeterBindingDevice,
     MeterBindingType,
@@ -88,6 +91,8 @@ from .models import (
 from .services import business_day as B
 from .services import standards as STD
 from .services import cost_water as CW
+from .services import feishu as FS
+from .services import feishu_alerts as FA
 from .services import ranges, slots
 from .services import summary as S
 from .services.snapshot import build_line, build_overview
@@ -1356,6 +1361,215 @@ def unit_consumption(request: HttpRequest) -> JsonResponse:
     return json_ok(
         ranges.unit_consumption_range(energy, granularity, start, end, now=now)
     )
+
+
+def _feishu_config_json(cfg: FeishuConfig) -> dict:
+    """配置回显 —— **绝不返回应用密钥明文**，只告诉前端是否已设置。"""
+    return {
+        "appId": cfg.app_id,
+        "appSecret": "",
+        "hasSecret": bool(cfg.app_secret),
+        "chatId": cfg.chat_id,
+        "enabled": cfg.enabled,
+        "electricThreshold": float(cfg.electric_threshold or 0),
+        "waterThreshold": float(cfg.water_threshold or 0),
+        "steamThreshold": float(cfg.steam_threshold or 0),
+        "updatedAt": cfg.updated_at,
+        "updatedBy": cfg.updated_by,
+    }
+
+
+@csrf_exempt
+@require_http_methods(["GET", "PUT"])
+def admin_feishu_config(request: HttpRequest) -> JsonResponse:
+    """飞书通知配置（v1.9.0，单例）。GET 回显；PUT 保存。"""
+    cfg = FS.load_config()
+    if request.method == "GET":
+        return json_ok(_feishu_config_json(cfg))
+    try:
+        body = _body(request)
+    except ValueError as exc:
+        return json_err(str(exc))
+    if "appId" in body:
+        cfg.app_id = str(body.get("appId") or "").strip()[:128]
+    secret = str(body.get("appSecret") or "").strip()
+    if secret:
+        cfg.app_secret = secret[:256]
+    if "chatId" in body:
+        cfg.chat_id = str(body.get("chatId") or "").strip()[:128]
+    if "enabled" in body:
+        cfg.enabled = bool(body.get("enabled"))
+    for key, field in (
+        ("electricThreshold", "electric_threshold"),
+        ("waterThreshold", "water_threshold"),
+        ("steamThreshold", "steam_threshold"),
+    ):
+        if key in body:
+            try:
+                setattr(cfg, field, Decimal(str(body.get(key) or 0)))
+            except (InvalidOperation, ValueError):
+                return json_err(f"{key} 必须是数字")
+    cfg.updated_by = str(body.get("updatedBy") or "admin")[:32]
+    cfg.save()
+    return json_ok(_feishu_config_json(cfg))
+
+
+@csrf_exempt
+@require_POST
+def admin_feishu_test(request: HttpRequest) -> JsonResponse:
+    """发送一条飞书测试卡片，验证应用 ID / 密钥 / 群聊 ID 是否可用。"""
+    card = {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "blue",
+            "title": {"tag": "plain_text", "content": "飞书通知测试"},
+        },
+        "elements": [
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "lark_md",
+                    "content": "能源产效管理平台已成功连接到本群聊。\n异常通知开启后，将在产线无产量但能耗超阈值时提醒。",
+                },
+            }
+        ],
+    }
+    try:
+        message_id = FS.send_card(card)
+    except FS.FeishuError as exc:
+        return json_err(str(exc), status=502, code="FEISHU_SEND_FAILED")
+    return json_ok({"messageId": message_id})
+
+
+def _energy_user_json(u: EnergyUser) -> dict:
+    return {
+        "id": u.id,
+        "username": u.username,
+        "nickname": u.nickname,
+        "feishuOpenId": u.feishu_open_id,
+        "lineCode": u.line.line_code if u.line_id else "",
+        "lineName": u.line.line_name if u.line_id else "",
+        "roleName": u.role_name,
+        "phone": u.phone,
+        "email": u.email,
+        "status": u.status,
+        "updatedAt": u.updated_at,
+    }
+
+
+def _set_user_line(user: EnergyUser, raw: str | None) -> str | None:
+    code = str(raw or "").strip().upper()
+    if not code:
+        user.line = None
+        return None
+    line = ProductionLine.objects.filter(line_code=code).first()
+    if line is None:
+        return f"产线不存在：{code}"
+    user.line = line
+    return None
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def admin_energy_users(request: HttpRequest) -> JsonResponse:
+    """通知联系人（v1.9.0）：谁负责哪条线、飞书 open_id 是多少。"""
+    if request.method == "GET":
+        qs = EnergyUser.objects.select_related("line").all()
+        status = str(request.GET.get("status") or "").strip()
+        if status:
+            qs = qs.filter(status=status)
+        rows = [_energy_user_json(u) for u in qs]
+        return json_ok(_paged(request, rows))
+    try:
+        body = _body(request)
+    except ValueError as exc:
+        return json_err(str(exc))
+    username = str(body.get("username") or "").strip()[:64]
+    if not username:
+        return json_err("用户名不能为空")
+    if EnergyUser.objects.filter(username=username).exists():
+        return json_err(f"用户名已存在：{username}", status=409)
+    user = EnergyUser(username=username)
+    user.nickname = str(body.get("nickname") or "").strip()[:64]
+    user.feishu_open_id = str(body.get("feishuOpenId") or "").strip()[:128]
+    user.role_name = str(body.get("roleName") or "产线操作员").strip()[:64]
+    user.phone = str(body.get("phone") or "").strip()[:32]
+    user.email = str(body.get("email") or "").strip()[:128]
+    user.status = (
+        EnergyUser.STATUS_DISABLED
+        if str(body.get("status") or "") == EnergyUser.STATUS_DISABLED
+        else EnergyUser.STATUS_ENABLED
+    )
+    error = _set_user_line(user, body.get("lineCode"))
+    if error:
+        return json_err(error)
+    user.save()
+    return json_ok({"row": _energy_user_json(user)})
+
+
+@csrf_exempt
+@require_http_methods(["PUT", "DELETE"])
+def admin_energy_user_detail(request: HttpRequest, pk: int) -> JsonResponse:
+    user = EnergyUser.objects.filter(pk=pk).first()
+    if user is None:
+        return json_err(f"联系人不存在：{pk}", 404)
+    if request.method == "DELETE":
+        user.delete()
+        return json_ok({"deleted": pk})
+    try:
+        body = _body(request)
+    except ValueError as exc:
+        return json_err(str(exc))
+    if "username" in body:
+        username = str(body.get("username") or "").strip()[:64]
+        if not username:
+            return json_err("用户名不能为空")
+        if EnergyUser.objects.exclude(pk=user.pk).filter(username=username).exists():
+            return json_err(f"用户名已存在：{username}", status=409)
+        user.username = username
+    for key, field, limit in (
+        ("nickname", "nickname", 64),
+        ("feishuOpenId", "feishu_open_id", 128),
+        ("roleName", "role_name", 64),
+        ("phone", "phone", 32),
+        ("email", "email", 128),
+    ):
+        if key in body:
+            setattr(user, field, str(body.get(key) or "").strip()[:limit])
+    if "status" in body:
+        user.status = (
+            EnergyUser.STATUS_DISABLED
+            if str(body.get("status")) == EnergyUser.STATUS_DISABLED
+            else EnergyUser.STATUS_ENABLED
+        )
+    if "lineCode" in body:
+        error = _set_user_line(user, body.get("lineCode"))
+        if error:
+            return json_err(error)
+    user.save()
+    return json_ok({"row": _energy_user_json(user)})
+
+
+@require_GET
+def admin_feishu_alert_logs(request: HttpRequest) -> JsonResponse:
+    """飞书通知发送记录（最近 500 条）。"""
+    rows = [
+        {
+            "id": x.id,
+            "energy": x.energy,
+            "lineCode": x.line.line_code if x.line_id else "",
+            "scopeKey": x.scope_key,
+            "date": x.stat_date,
+            "hour": x.stat_hour,
+            "usage": x.usage_value,
+            "output": x.output_value,
+            "threshold": x.threshold,
+            "messageId": x.message_id,
+            "sentAt": x.sent_at,
+        }
+        for x in FeishuAlertLog.objects.select_related("line").order_by("-sent_at")[:500]
+    ]
+    return json_ok(_paged(request, rows))
 
 
 @require_GET

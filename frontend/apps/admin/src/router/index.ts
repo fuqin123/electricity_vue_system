@@ -226,6 +226,12 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '系统参数', desc: '能耗阈值、采集策略、大屏参数与运维策略' }
       },
       {
+        path: 'system/feishu',
+        name: 'system-feishu',
+        component: () => import('@/views/system/FeishuView.vue'),
+        meta: { title: '飞书通知', desc: '飞书应用配置、异常通知开关与发送记录' }
+      },
+      {
         path: 'system/dict',
         name: 'system-dict',
         component: () => import('@/views/system/DictView.vue'),

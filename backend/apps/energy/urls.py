@@ -48,6 +48,12 @@ _ADMIN_ROUTES = [
     ("alarms", api.admin_alarms, "admin-alarms"),
     ("alarms/<int:pk>/ack", api.admin_alarm_ack, "admin-alarm-ack"),
     ("params", api.admin_params, "admin-params"),
+    # 飞书通知配置 / 测试 / 联系人 / 通知记录（v1.9.0）
+    ("feishu-config", api.admin_feishu_config, "admin-feishu-config"),
+    ("feishu-test", api.admin_feishu_test, "admin-feishu-test"),
+    ("feishu-alert-logs", api.admin_feishu_alert_logs, "admin-feishu-alert-logs"),
+    ("energy-users", api.admin_energy_users, "admin-energy-users"),
+    ("energy-users/<int:pk>", api.admin_energy_user_detail, "admin-energy-user-detail"),
     # 成本水手动补采（v1.8.8）：外部接口 11:30 未返回数据时的一次性补采入口
     ("cost-water/collect", api.admin_cost_water_collect, "admin-cost-water-collect"),
     # 视频监控配置（v1.7.5）：网关 IP / 端口 + 各产线 RTSP 源

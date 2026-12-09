@@ -1,87 +1,163 @@
 <script setup lang="ts">
 /**
- * UserView —— 用户管理
+ * UserView —— 通知联系人 / 产线负责人（v1.9.0）
  *
- * ⚠ 合规要求：正式环境登录必须走公司统一身份认证（SSO），不允许独立账号体系。
- *   本页的「新增用户 / 重置密码」在接入 SSO 后应改为「授权 / 撤权」语义。
- *
- * 本期为框架阶段：列表查询与分页已通，写操作留给后端接口。
+ * ⚠ 这不是登录账号：现场登录仍走统一身份认证（SSO）。
+ *   本页维护「谁负责哪条产线」以及飞书 open_id，用于异常通知时 @ 对应负责人。
  */
-import { computed, ref } from 'vue';
-import { adminApi, type SysUser } from '@eep/shared';
+import { computed, onMounted, reactive, ref } from 'vue';
+import { ElMessage, ElMessageBox } from 'element-plus';
+import { adminApi, type EnergyUserRow, type EnergyUserPayload, type LineMaster } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
-import { notImplemented } from '@/utils/pending';
 
 const status = ref('');
-const roleName = ref('');
+const tick = ref(0);
 const extraQuery = computed(() => ({
   ...(status.value ? { status: status.value } : {}),
-  ...(roleName.value ? { roleName: roleName.value } : {})
+  tick: tick.value
 }));
 
+const lines = ref<LineMaster[]>([]);
 const dialogVisible = ref(false);
-const current = ref<SysUser | null>(null);
+const saving = ref(false);
+const editing = ref<EnergyUserRow | null>(null);
+const form = reactive<EnergyUserPayload>({
+  username: '',
+  nickname: '',
+  feishuOpenId: '',
+  lineCode: '',
+  roleName: '产线操作员',
+  phone: '',
+  email: '',
+  status: 'enabled'
+});
 
 const columns: TableColumn[] = [
   { prop: 'username', label: '用户名', width: 130 },
   { prop: 'nickname', label: '姓名', width: 110 },
-  { prop: 'deptName', label: '所属组织', width: 140 },
-  { prop: 'roleName', label: '角色', width: 130, slot: 'col-role' },
+  { prop: 'lineName', label: '绑定产线', minWidth: 140 },
+  { prop: 'feishuOpenId', label: '飞书 open_id', minWidth: 220 },
+  { prop: 'roleName', label: '角色', width: 120, slot: 'col-role' },
   { prop: 'phone', label: '手机号', width: 140, mono: true },
-  { prop: 'email', label: '邮箱', minWidth: 200 },
-  { prop: 'status', label: '状态', width: 90, slot: 'col-status' },
-  { prop: 'lastLoginAt', label: '最近登录', width: 180, mono: true }
+  { prop: 'email', label: '邮箱', minWidth: 180 },
+  { prop: 'status', label: '状态', width: 90, slot: 'col-status' }
 ];
 
-function openEdit(row: SysUser) {
-  current.value = row;
-  dialogVisible.value = true;
+async function loadLines() {
+  try {
+    const res = await adminApi.getLines({ page: 1, pageSize: 200 });
+    lines.value = res.list.filter((l) => !l.nodeType || l.nodeType === 'line');
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  }
+}
+
+function resetForm() {
+  Object.assign(form, {
+    username: '',
+    nickname: '',
+    feishuOpenId: '',
+    lineCode: '',
+    roleName: '产线操作员',
+    phone: '',
+    email: '',
+    status: 'enabled'
+  });
 }
 
 function openCreate() {
-  current.value = null;
+  editing.value = null;
+  resetForm();
   dialogVisible.value = true;
 }
+
+function openEdit(row: EnergyUserRow) {
+  editing.value = row;
+  Object.assign(form, {
+    username: row.username,
+    nickname: row.nickname,
+    feishuOpenId: row.feishuOpenId,
+    lineCode: row.lineCode,
+    roleName: row.roleName,
+    phone: row.phone,
+    email: row.email,
+    status: row.status
+  });
+  dialogVisible.value = true;
+}
+
+async function save() {
+  if (!form.username.trim()) {
+    ElMessage.warning('请填写用户名');
+    return;
+  }
+  saving.value = true;
+  try {
+    if (editing.value) {
+      await adminApi.updateEnergyUser(editing.value.id, { ...form });
+      ElMessage.success('联系人已更新');
+    } else {
+      await adminApi.createEnergyUser({ ...form });
+      ElMessage.success('联系人已新增');
+    }
+    dialogVisible.value = false;
+    tick.value += 1;
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function remove(row: EnergyUserRow) {
+  try {
+    await ElMessageBox.confirm(`确定删除联系人「${row.nickname || row.username}」？`, '删除确认', {
+      type: 'warning'
+    });
+  } catch {
+    return;
+  }
+  try {
+    await adminApi.deleteEnergyUser(row.id);
+    ElMessage.success('已删除');
+    tick.value += 1;
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  }
+}
+
+onMounted(loadLines);
 </script>
 
 <template>
   <div>
     <PageHeader>
       <template #actions>
-        <el-button type="primary" plain @click="notImplemented('导出用户清单')">
-          <el-icon><Download /></el-icon>&nbsp;导出
-        </el-button>
         <el-button type="primary" @click="openCreate">
-          <el-icon><Plus /></el-icon>&nbsp;新增用户
+          <el-icon><Plus /></el-icon>&nbsp;新增联系人
         </el-button>
       </template>
     </PageHeader>
 
     <el-alert
-      type="warning"
+      type="info"
       :closable="false"
       show-icon
       class="mb-16"
-      title="账号体系合规提示"
-      description="按代码仓库管理规范，登录必须走统一身份认证（SSO），不允许独立账号体系。本页在接入 SSO 前仅用于权限映射维护。"
+      title="产线负责人用于飞书异常通知 @"
+      description="绑定产线后，该线出现「无产量但能耗超阈值」时会 @ 这里的飞书 open_id。open_id 可在飞书开放平台或群成员信息中获取。"
     />
 
     <TablePage
       :columns="columns"
-      :fetch="adminApi.getUsers"
+      :fetch="adminApi.getEnergyUsers"
       :extra-query="extraQuery"
-      keyword-placeholder="用户名 / 姓名 / 手机号"
-      :op-width="180"
+      keyword-placeholder="用户名 / 姓名 / 产线 / open_id"
+      :op-width="150"
     >
       <template #filters>
-        <el-select v-model="roleName" placeholder="全部角色" clearable style="width: 150px">
-          <el-option label="超级管理员" value="超级管理员" />
-          <el-option label="能源管理员" value="能源管理员" />
-          <el-option label="产线操作员" value="产线操作员" />
-          <el-option label="只读用户" value="只读用户" />
-        </el-select>
         <el-select v-model="status" placeholder="全部状态" clearable style="width: 120px">
           <el-option label="启用" value="enabled" />
           <el-option label="停用" value="disabled" />
@@ -100,40 +176,56 @@ function openCreate() {
 
       <template #op="{ row }">
         <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
-        <el-button link type="primary" @click="notImplemented(`重置 ${row.username} 的密码`)">重置密码</el-button>
+        <el-button link type="danger" @click="remove(row)">删除</el-button>
       </template>
     </TablePage>
 
-    <el-dialog v-model="dialogVisible" :title="current ? `编辑用户 · ${current.username}` : '新增用户'" width="520px">
-      <el-form label-width="92px" label-position="right">
-        <el-form-item label="用户名">
-          <el-input :model-value="current?.username" placeholder="用于登录的唯一标识" />
+    <el-dialog v-model="dialogVisible" :title="editing ? `编辑联系人 · ${editing.username}` : '新增联系人'" width="560px">
+      <el-form label-width="110px" label-position="right">
+        <el-form-item label="用户名" required>
+          <el-input v-model="form.username" placeholder="唯一标识，如 zhangsan" />
         </el-form-item>
         <el-form-item label="姓名">
-          <el-input :model-value="current?.nickname" />
+          <el-input v-model="form.nickname" />
         </el-form-item>
-        <el-form-item label="所属组织">
-          <el-input :model-value="current?.deptName" />
+        <el-form-item label="绑定产线">
+          <el-select v-model="form.lineCode" clearable filterable placeholder="请选择产线" style="width: 100%">
+            <el-option
+              v-for="l in lines"
+              :key="l.code"
+              :label="`${l.name}（${l.code}）`"
+              :value="l.code"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="飞书 open_id">
+          <el-input v-model="form.feishuOpenId" placeholder="ou_xxxxxxxxxxxx" />
         </el-form-item>
         <el-form-item label="角色">
-          <el-select :model-value="current?.roleName" placeholder="请选择角色" style="width: 100%">
-            <el-option label="超级管理员" value="超级管理员" />
-            <el-option label="能源管理员" value="能源管理员" />
+          <el-select v-model="form.roleName" style="width: 100%">
             <el-option label="产线操作员" value="产线操作员" />
+            <el-option label="能源管理员" value="能源管理员" />
+            <el-option label="超级管理员" value="超级管理员" />
             <el-option label="只读用户" value="只读用户" />
           </el-select>
         </el-form-item>
         <el-form-item label="手机号">
-          <el-input :model-value="current?.phone" />
+          <el-input v-model="form.phone" />
         </el-form-item>
         <el-form-item label="邮箱">
-          <el-input :model-value="current?.email" />
+          <el-input v-model="form.email" />
+        </el-form-item>
+        <el-form-item label="状态">
+          <el-radio-group v-model="form.status">
+            <el-radio-button value="enabled">启用</el-radio-button>
+            <el-radio-button value="disabled">停用</el-radio-button>
+          </el-radio-group>
         </el-form-item>
       </el-form>
 
       <template #footer>
         <el-button @click="dialogVisible = false">取消</el-button>
-        <el-button type="primary" @click="notImplemented('保存用户')">保存</el-button>
+        <el-button type="primary" :loading="saving" @click="save">保存</el-button>
       </template>
     </el-dialog>
   </div>

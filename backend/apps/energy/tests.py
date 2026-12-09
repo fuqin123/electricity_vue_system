@@ -38,6 +38,9 @@ from apps.energy.models import (
     MeterBindingWorkshop,
     EnergyReviewLog,
     EnergyType,
+    EnergyUser,
+    FeishuAlertLog,
+    FeishuConfig,
     PeriodSummary,
     ProductionHourly,
     ProductionLine,
@@ -59,6 +62,8 @@ from apps.energy.models import (
 from apps.energy.services import alerts
 from apps.energy.services import business_day as B
 from apps.energy.services import cost_water as cost_water_service
+from apps.energy.services import feishu as feishu_service
+from apps.energy.services import feishu_alerts as feishu_alerts_service
 from apps.energy.services import plc as plc_service
 from apps.energy.services import ranges, registry, slots
 from apps.energy.services import summary as S
@@ -5320,3 +5325,141 @@ class CostWaterTests(TestCase):
         row = data["rows"][0]
         self.assertIsNone(row["totalWaterT"])
         self.assertIsNone(row["utilization"])
+
+
+class FeishuTests(TestCase):
+    """v1.9.0：飞书通知配置、联系人线别绑定与异常扫描。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="V190-L1", line_name="通知测试线",
+            node_type=ProductionLine.NODE_LINE, parent=cls.ws,
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-FS", name="飞书测试网关", kind=EnergyGateway.KIND_MODBUS,
+            host="127.0.0.1", port=1,
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="FS-E1", name="通知测试电表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+        )
+
+    def _config(self, **kwargs):
+        defaults = dict(
+            enabled=True, app_id="cli_test", app_secret="secret",
+            chat_id="oc_test", electric_threshold=Decimal("10"),
+        )
+        defaults.update(kwargs)
+        return FeishuConfig.objects.create(**defaults)
+
+    def test_配置接口不返回密钥明文(self):
+        self._config()
+        res = Client().get("/api/admin/feishu-config")
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["appId"], "cli_test")
+        self.assertEqual(body["appSecret"], "")
+        self.assertTrue(body["hasSecret"])
+        self.assertTrue(body["enabled"])
+
+    def test_保存配置空密钥保持原值(self):
+        self._config()
+        res = Client().put(
+            "/api/admin/feishu-config",
+            data=json.dumps({"appId": "cli_new", "appSecret": "", "chatId": "oc_new", "enabled": False}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        cfg = FeishuConfig.objects.first()
+        self.assertEqual(cfg.app_id, "cli_new")
+        self.assertEqual(cfg.app_secret, "secret", "空密钥不应覆盖已保存的值")
+        self.assertFalse(cfg.enabled)
+
+    def test_联系人线别绑定CRUD(self):
+        client = Client()
+        created = client.post(
+            "/api/admin/energy-users",
+            data=json.dumps({
+                "username": "zhangsan", "nickname": "张三",
+                "feishuOpenId": "ou_test", "lineCode": self.line.line_code,
+            }),
+            content_type="application/json",
+        )
+        self.assertEqual(created.status_code, 200, created.content)
+        pk = created.json()["row"]["id"]
+        self.assertEqual(created.json()["row"]["lineName"], self.line.line_name)
+
+        rows = client.get("/api/admin/energy-users").json()
+        self.assertEqual(rows["total"], 1)
+        self.assertEqual(rows["list"][0]["feishuOpenId"], "ou_test")
+
+        updated = client.put(
+            f"/api/admin/energy-users/{pk}",
+            data=json.dumps({"nickname": "张三丰", "status": "disabled"}),
+            content_type="application/json",
+        )
+        self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()["row"]["nickname"], "张三丰")
+
+        deleted = client.delete(f"/api/admin/energy-users/{pk}")
+        self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(EnergyUser.objects.exists())
+
+    def test_无产量超阈值发送飞书卡片并at负责人(self):
+        self._config()
+        EnergyUser.objects.create(
+            username="owner", nickname="线长",
+            feishu_open_id="ou_owner", line=self.line,
+        )
+        # 2026-12-09 09:00 小时：用电 50 kWh，无产量
+        EnergyHourly.objects.create(
+            meter=self.meter, line=self.line, energy_type=self.meter.energy_type,
+            stat_date=datetime(2026, 12, 9).date(), stat_hour=9,
+            consumption=Decimal("50"), quality=EnergyHourly.Q_OK,
+        )
+        with mock.patch.object(feishu_service, "upload_image", return_value="img_test"), \
+             mock.patch.object(feishu_service, "send_card", return_value="om_test") as send:
+            result = feishu_alerts_service.scan(now=datetime(2026, 12, 9, 10, 5))
+        self.assertEqual(result["sent"], 1, result)
+        self.assertTrue(
+            FeishuAlertLog.objects.filter(
+                energy="electric", scope_key=self.line.line_code,
+                stat_date=datetime(2026, 12, 9).date(), stat_hour=9,
+            ).exists()
+        )
+        card_text = json.dumps(send.call_args.args[0], ensure_ascii=False)
+        self.assertIn("<at id=ou_owner></at>", card_text)
+        self.assertIn('"img_key": "img_test"', card_text)
+        self.assertIn("50.000", card_text)
+
+    def test_有产量或未开启时不发送(self):
+        self._config()
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=datetime(2026, 12, 9).date(),
+            stat_hour=9, standard_cases=Decimal("10"),
+        )
+        EnergyHourly.objects.create(
+            meter=self.meter, line=self.line, energy_type=self.meter.energy_type,
+            stat_date=datetime(2026, 12, 9).date(), stat_hour=9,
+            consumption=Decimal("50"), quality=EnergyHourly.Q_OK,
+        )
+        with mock.patch.object(feishu_service, "send_card") as send:
+            result = feishu_alerts_service.scan(now=datetime(2026, 12, 9, 10, 5))
+        self.assertEqual(result["sent"], 0)
+        send.assert_not_called()
+
+        ProductionCaseHourly.objects.all().delete()
+        FeishuConfig.objects.update(enabled=False)
+        with mock.patch.object(feishu_service, "send_card") as send2:
+            result2 = feishu_alerts_service.scan(now=datetime(2026, 12, 9, 10, 5))
+        self.assertEqual(result2["sent"], 0)
+        send2.assert_not_called()
+
+    def test_趋势图生成PNG(self):
+        from apps.energy.services.feishu_chart import render_usage_chart_png
+
+        png = render_usage_chart_png([1, 2, 3], [0, 1, 2], highlight_index=1)
+        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertGreater(len(png), 1000)

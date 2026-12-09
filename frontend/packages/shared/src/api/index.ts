@@ -511,6 +511,45 @@ export const adminApi = {
     return request<CostWaterCollectResult>('/api/admin/cost-water/collect', { method: 'POST' });
   },
 
+  /* ── 飞书通知（v1.9.0）── */
+  async getFeishuConfig(): Promise<FeishuConfigPayload> {
+    return request<FeishuConfigPayload>('/api/admin/feishu-config');
+  },
+  async saveFeishuConfig(payload: FeishuConfigPayload): Promise<FeishuConfigPayload> {
+    return request<FeishuConfigPayload>('/api/admin/feishu-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+  },
+  async testFeishu(): Promise<{ messageId: string }> {
+    return request<{ messageId: string }>('/api/admin/feishu-test', { method: 'POST' });
+  },
+  async getEnergyUsers(query: PageQuery = { page: 1, pageSize: 20 }): Promise<PageResult<EnergyUserRow>> {
+    return request<PageResult<EnergyUserRow>>('/api/admin/energy-users', {
+      params: query as Record<string, string>
+    });
+  },
+  async createEnergyUser(payload: EnergyUserPayload): Promise<{ row: EnergyUserRow }> {
+    return request<{ row: EnergyUserRow }>('/api/admin/energy-users', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+  async updateEnergyUser(id: number, payload: EnergyUserPayload): Promise<{ row: EnergyUserRow }> {
+    return request<{ row: EnergyUserRow }>(`/api/admin/energy-users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    });
+  },
+  async deleteEnergyUser(id: number): Promise<{ deleted: number }> {
+    return request<{ deleted: number }>(`/api/admin/energy-users/${id}`, { method: 'DELETE' });
+  },
+  async getFeishuAlertLogs(query: PageQuery = { page: 1, pageSize: 20 }): Promise<PageResult<FeishuAlertLogRow>> {
+    return request<PageResult<FeishuAlertLogRow>>('/api/admin/feishu-alert-logs', {
+      params: query as Record<string, string>
+    });
+  },
+
   /* ── 系统管理（后端未实现，仍用演示数据）── */
   async getUsers(query: PageQuery = { page: 1, pageSize: 10 }): Promise<PageResult<SysUser>> {
     if (!useApi('admin.users')) return delay(page(mockUsers(), query));
@@ -1446,6 +1485,63 @@ export interface CostWaterCollectResult {
   nonZeroCount: number;
   message: string;
   fetchedAt: string;
+}
+
+/* ── 飞书通知（v1.9.0）──────────────────────────────────── */
+export interface FeishuConfigPayload {
+  appId: string;
+  /** 回显时永远为空；保存时填了才更新 */
+  appSecret: string;
+  hasSecret?: boolean;
+  chatId: string;
+  enabled: boolean;
+  /** 产线无产量时的用电阈值（kWh/小时） */
+  electricThreshold: number;
+  /** 全车间无产量时的用水阈值（t/小时） */
+  waterThreshold: number;
+  /** 全车间无产量时的用汽阈值（t/小时） */
+  steamThreshold: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface EnergyUserRow {
+  id: number;
+  username: string;
+  nickname: string;
+  feishuOpenId: string;
+  lineCode: string;
+  lineName: string;
+  roleName: string;
+  phone: string;
+  email: string;
+  status: 'enabled' | 'disabled';
+  updatedAt?: string;
+}
+
+export interface EnergyUserPayload {
+  username: string;
+  nickname?: string;
+  feishuOpenId?: string;
+  lineCode?: string;
+  roleName?: string;
+  phone?: string;
+  email?: string;
+  status?: 'enabled' | 'disabled';
+}
+
+export interface FeishuAlertLogRow {
+  id: number;
+  energy: 'electric' | 'water' | 'steam';
+  lineCode: string;
+  scopeKey: string;
+  date: string;
+  hour: number;
+  usage: number | null;
+  output: number | null;
+  threshold: number | null;
+  messageId: string;
+  sentAt: string;
 }
 
 /** 水 / 汽单耗（v1.8.8）：water 已扣成本水，单位 kg/箱 */
