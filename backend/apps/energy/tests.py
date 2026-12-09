@@ -5481,6 +5481,10 @@ class AuxFocusedProductionTests(TestCase):
             line_code="AUX-N1", line_name="辅机单元",
             node_type=ProductionLine.NODE_AUX, parent=cls.ws,
         )
+        cls.line2 = ProductionLine.objects.create(
+            line_code="AUX-L2", line_name="辅机测试二线",
+            node_type=ProductionLine.NODE_LINE, parent=cls.ws,
+        )
         cls.gw = EnergyGateway.objects.create(
             code="GW-AUX", name="辅机测试网关", kind=EnergyGateway.KIND_MODBUS,
             host="127.0.0.1", port=1,
@@ -5490,15 +5494,29 @@ class AuxFocusedProductionTests(TestCase):
             scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw,
             slave=1, register=1000, usage_type="辅机用电", device_name="冰水",
         )
+        cls.line_meter = EnergyMeter.objects.create(
+            code="AUX-E2", name="一线生产线电表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw,
+            slave=2, register=1000, usage_type="生产线用电", device_name="生产线",
+        )
         cls.day = datetime(2026, 12, 9).date()
         EnergyHourly.objects.create(
             meter=cls.meter, line=cls.aux, energy_type=cls.meter.energy_type,
             stat_date=cls.day, stat_hour=8, consumption=Decimal("5"),
             quality=EnergyHourly.Q_OK,
         )
+        EnergyHourly.objects.create(
+            meter=cls.line_meter, line=cls.line, energy_type=cls.line_meter.energy_type,
+            stat_date=cls.day, stat_hour=8, consumption=Decimal("7"),
+            quality=EnergyHourly.Q_OK,
+        )
         ProductionCaseHourly.objects.create(
             line=cls.line, stat_date=cls.day, stat_hour=8,
             standard_cases=Decimal("100"),
+        )
+        ProductionCaseHourly.objects.create(
+            line=cls.line2, stat_date=cls.day, stat_hour=8,
+            standard_cases=Decimal("200"),
         )
 
     def test_辅机设备按日查询带出车间产量(self):
@@ -5512,4 +5530,17 @@ class AuxFocusedProductionTests(TestCase):
         )
         self.assertEqual(res.status_code, 200, res.content)
         body = res.json()
-        self.assertEqual(body["production"]["values"], [100.0])
+        self.assertEqual(body["production"]["values"], [300.0], "辅机口径应为整个车间产量")
+
+    def test_生产线设备按日查询带出本线产量(self):
+        res = Client().get(
+            "/api/energy/range",
+            {
+                "date": "2026-12-09", "granularity": "day", "scope": "all",
+                "kind": "elec", "workshop": self.ws.line_code,
+                "usageType": "生产线用电", "device": "生产线",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["production"]["values"], [100.0], "生产线口径只取本线产量")

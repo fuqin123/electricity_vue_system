@@ -169,15 +169,14 @@ def _production_lines_for(
     """本次用量对应的产量分母产线。
 
     · scope=line / 选中真实产线 → 该线；
-    · 选中绑定设备且设备指定了真实产线 → 该线；
     · 选中单块仪表且仪表挂在真实产线 → 该线；
-    · 选中辅机 / 类型 / 设备（非单线）→ 整个车间；
+    · 选中类型 / 设备，且这批计量点**都属于同一条真实产线** → 该线；
+    · 选中辅机 / 瓶胚 / 调配等非产线单元 → 整个车间；
     · 水 / 汽（没有分线计量）→ 整个车间。
 
-    ⚠ v1.9.0：不要再用「焦点计量点恰好都在同一条线」去推断产量分母。
-      辅机 / 冰水机等设备的电表偶尔会挂在产线节点上，按电表推断会把产量
-      锁到那条线，产线停产时就显示没有产量。类型 / 设备口径按车间产量，
-      与 v1.8.1 的口径说明一致。
+    ⚠ v1.9.0：类型 / 设备口径先看「这批表是否同属一条真实产线」。
+      生产线用电（如「一线 → 生产线」）要返回该线产量；
+      辅机 / 瓶胚 / 调配的电表挂在 aux 节点，返回整个车间产量。
     """
     if line_code:
         return _lines_scope(line_code)
@@ -187,6 +186,14 @@ def _production_lines_for(
         node = ProductionLine.objects.filter(line_code=node_code).first()
         if node is not None and node.is_line:
             return [node]
+    if focused:
+        line_ids = {
+            m.line_id
+            for m in focus_meters
+            if m.line_id and m.line and m.line.is_line
+        }
+        if len(line_ids) == 1:
+            return list(ProductionLine.objects.filter(pk__in=line_ids))
     return _workshop_production_lines(workshop)
 
 
