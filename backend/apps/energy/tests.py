@@ -5499,6 +5499,13 @@ class AuxFocusedProductionTests(TestCase):
             scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw,
             slave=2, register=1000, usage_type="生产线用电", device_name="生产线",
         )
+        # 现场可能存在「辅机冰水机电表台账挂在了产线节点」的情况；
+        # 只要用能类型是辅机用电，产量仍必须按整个车间，不能锁到这条线。
+        cls.aux_on_line = EnergyMeter.objects.create(
+            code="AUX-E3", name="辅机冰水电表（挂线）", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw,
+            slave=3, register=1000, usage_type="辅机用电", device_name="冰水",
+        )
         cls.day = datetime(2026, 12, 9).date()
         EnergyHourly.objects.create(
             meter=cls.meter, line=cls.aux, energy_type=cls.meter.energy_type,
@@ -5508,6 +5515,11 @@ class AuxFocusedProductionTests(TestCase):
         EnergyHourly.objects.create(
             meter=cls.line_meter, line=cls.line, energy_type=cls.line_meter.energy_type,
             stat_date=cls.day, stat_hour=8, consumption=Decimal("7"),
+            quality=EnergyHourly.Q_OK,
+        )
+        EnergyHourly.objects.create(
+            meter=cls.aux_on_line, line=cls.line, energy_type=cls.aux_on_line.energy_type,
+            stat_date=cls.day, stat_hour=8, consumption=Decimal("6"),
             quality=EnergyHourly.Q_OK,
         )
         ProductionCaseHourly.objects.create(

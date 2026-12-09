@@ -165,6 +165,7 @@ def _production_lines_for(
     focused: bool,
     node_code: str | None = None,
     meter_line: ProductionLine | None = None,
+    aux_hint: bool = False,
 ) -> list[ProductionLine]:
     """本次用量对应的产量分母产线。
 
@@ -176,10 +177,13 @@ def _production_lines_for(
 
     ⚠ v1.9.0：类型 / 设备口径先看「这批表是否同属一条真实产线」。
       生产线用电（如「一线 → 生产线」）要返回该线产量；
-      辅机 / 瓶胚 / 调配的电表挂在 aux 节点，返回整个车间产量。
+      辅机 / 瓶胚 / 调配等用能类型一律按整个车间产量 —— 即使个别电表
+      在台账里挂在了某条产线节点上，也不能把产量锁到那条线。
     """
     if line_code:
         return _lines_scope(line_code)
+    if aux_hint:
+        return _workshop_production_lines(workshop)
     if meter_line is not None and meter_line.is_line:
         return [meter_line]
     if node_code:
@@ -992,6 +996,18 @@ def usage_range(
             primary_unit = series[0]["unit"]
 
         # ── 产量 / 单耗（v1.8.1）──
+        # v1.9.0：辅机 / 瓶胚 / 调配等用能类型按整个车间产量；
+        # 生产线用电才按「同属一条真实产线」的推断取本线产量。
+        aux_names = [usage_type]
+        if binding_type is not None:
+            aux_names.append(binding_type.name)
+        if binding_device is not None:
+            aux_names.append(binding_device.type.name)
+        aux_hint = any(
+            any(k in str(name) for k in ("辅机", "瓶胚", "调配"))
+            for name in aux_names
+            if name
+        )
         prod_lines = _production_lines_for(
             workshop,
             None,
@@ -999,6 +1015,7 @@ def usage_range(
             focused=True,
             node_code=node_code,
             meter_line=meter.line if meter is not None else None,
+            aux_hint=aux_hint,
         )
         if granularity == "hour":
             prod_values, prod_unit = _production_hour_series(prod_lines, buckets)

@@ -53,6 +53,10 @@ const {
 } = useEnergyUsage('electric');
 
 const router = useRouter();
+// v1.9.0：页面已取消「显示」勾选框，用量 / 产量 / 单耗固定展示
+showUsage.value = true;
+showOutput.value = true;
+showUnit.value = true;
 const QUICK = usageQuickSpans();
 
 function applyQuick(hours: number, gran: 'hour' | 'day' | 'month') {
