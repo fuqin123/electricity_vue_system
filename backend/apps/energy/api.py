@@ -1442,13 +1442,19 @@ def admin_feishu_test(request: HttpRequest) -> JsonResponse:
 
 
 def _energy_user_json(u: EnergyUser) -> dict:
+    lines = list(u.lines.all())
+    if not lines and u.line_id:
+        lines = [u.line]
+    codes = [l.line_code for l in lines]
+    names = [l.line_name for l in lines]
     return {
         "id": u.id,
         "username": u.username,
         "nickname": u.nickname,
         "feishuOpenId": u.feishu_open_id,
-        "lineCode": u.line.line_code if u.line_id else "",
-        "lineName": u.line.line_name if u.line_id else "",
+        "lineCodes": codes,
+        "lineCode": codes[0] if codes else "",
+        "lineName": "、".join(names),
         "roleName": u.role_name,
         "phone": u.phone,
         "email": u.email,
@@ -1457,16 +1463,26 @@ def _energy_user_json(u: EnergyUser) -> dict:
     }
 
 
-def _set_user_line(user: EnergyUser, raw: str | None) -> str | None:
-    code = str(raw or "").strip().upper()
-    if not code:
-        user.line = None
-        return None
-    line = ProductionLine.objects.filter(line_code=code).first()
-    if line is None:
-        return f"产线不存在：{code}"
-    user.line = line
-    return None
+def _resolve_lines(raw) -> tuple[list[ProductionLine], str | None]:
+    """把 lineCodes / lineCode 统一解析成产线列表（去重，保持顺序）。"""
+    if raw is None:
+        raw = []
+    if isinstance(raw, str):
+        raw = [raw]
+    codes = []
+    for item in raw:
+        code = str(item or "").strip().upper()
+        if code and code not in codes:
+            codes.append(code)
+    if not codes:
+        return [], None
+    lines = list(ProductionLine.objects.filter(line_code__in=codes))
+    found = {line.line_code for line in lines}
+    missing = [code for code in codes if code not in found]
+    if missing:
+        return [], f"产线不存在：{','.join(missing)}"
+    by_code = {line.line_code: line for line in lines}
+    return [by_code[code] for code in codes], None
 
 
 @csrf_exempt
@@ -1474,7 +1490,7 @@ def _set_user_line(user: EnergyUser, raw: str | None) -> str | None:
 def admin_energy_users(request: HttpRequest) -> JsonResponse:
     """通知联系人（v1.9.0）：谁负责哪条线、飞书 open_id 是多少。"""
     if request.method == "GET":
-        qs = EnergyUser.objects.select_related("line").all()
+        qs = EnergyUser.objects.select_related("line").prefetch_related("lines")
         status = str(request.GET.get("status") or "").strip()
         if status:
             qs = qs.filter(status=status)
@@ -1500,10 +1516,14 @@ def admin_energy_users(request: HttpRequest) -> JsonResponse:
         if str(body.get("status") or "") == EnergyUser.STATUS_DISABLED
         else EnergyUser.STATUS_ENABLED
     )
-    error = _set_user_line(user, body.get("lineCode"))
+    lines, error = _resolve_lines(
+        body.get("lineCodes") if "lineCodes" in body else body.get("lineCode")
+    )
     if error:
         return json_err(error)
+    user.line = lines[0] if lines else None
     user.save()
+    user.lines.set(lines)
     return json_ok({"row": _energy_user_json(user)})
 
 
@@ -1542,10 +1562,16 @@ def admin_energy_user_detail(request: HttpRequest, pk: int) -> JsonResponse:
             if str(body.get("status")) == EnergyUser.STATUS_DISABLED
             else EnergyUser.STATUS_ENABLED
         )
-    if "lineCode" in body:
-        error = _set_user_line(user, body.get("lineCode"))
+    if "lineCodes" in body or "lineCode" in body:
+        lines, error = _resolve_lines(
+            body.get("lineCodes") if "lineCodes" in body else body.get("lineCode")
+        )
         if error:
             return json_err(error)
+        user.line = lines[0] if lines else None
+        user.save()
+        user.lines.set(lines)
+        return json_ok({"row": _energy_user_json(user)})
     user.save()
     return json_ok({"row": _energy_user_json(user)})
 

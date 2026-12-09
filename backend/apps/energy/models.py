@@ -1771,6 +1771,13 @@ class EnergyUser(models.Model):
         related_name="energy_users",
         verbose_name="绑定产线",
     )
+    #: v1.9.0：一个负责人可以负责多条产线；`line` 保留为第一条，兼容旧接口
+    lines = models.ManyToManyField(
+        ProductionLine,
+        blank=True,
+        related_name="energy_user_bindings",
+        verbose_name="绑定产线（多条）",
+    )
     role_name = models.CharField("角色", max_length=64, blank=True, default="产线操作员")
     phone = models.CharField("手机号", max_length=32, blank=True, default="")
     email = models.CharField("邮箱", max_length=128, blank=True, default="")

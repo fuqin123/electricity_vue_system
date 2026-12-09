@@ -2,8 +2,8 @@
 
 只做三件事：
   1. 用应用 ID / 密钥换 `tenant_access_token`（带缓存）；
-  2. 上传图表 PNG、发送群聊消息；
-  3. 组装异常通知卡片（含 @ 产线负责人、趋势图、具体小时用量/产量）。
+  2. 发送群聊交互卡片；
+  3. 组装异常通知卡片（含 @ 产线负责人、具体小时用量/产量/阈值）。
 
 长连接（接收卡片回传）在 `management/commands/feishu_ws.py`，本模块只负责
 「发出去」与「收到回传后重新组装卡片」。
@@ -18,7 +18,6 @@ import json
 import time
 import urllib.error
 import urllib.request
-import uuid
 from decimal import Decimal
 
 from ..models import FeishuConfig
@@ -82,50 +81,6 @@ def tenant_access_token(cfg: FeishuConfig | None = None) -> str:
     return token
 
 
-def _multipart(fields: dict[str, str], file_field: str, filename: str, content: bytes) -> tuple[bytes, str]:
-    boundary = f"----eep{uuid.uuid4().hex}"
-    out = bytearray()
-    for key, val in fields.items():
-        out += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{val}\r\n".encode()
-    out += (
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"{file_field}\"; "
-        f"filename=\"{filename}\"\r\nContent-Type: image/png\r\n\r\n"
-    ).encode()
-    out += content
-    out += f"\r\n--{boundary}--\r\n".encode()
-    return bytes(out), boundary
-
-
-def upload_image(png: bytes, cfg: FeishuConfig | None = None) -> str:
-    """上传图片到飞书，返回 image_key。"""
-    cfg = cfg or load_config()
-    token = tenant_access_token(cfg)
-    body, boundary = _multipart({"image_type": "message"}, "image", "trend.png", png)
-    req = urllib.request.Request(
-        f"{BASE}/im/v1/images",
-        data=body,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", "replace")[:300]
-        raise FeishuError(f"飞书图片上传 HTTP {exc.code}：{detail}") from exc
-    except urllib.error.URLError as exc:
-        raise FeishuError(f"飞书图片上传网络错误：{exc.reason}") from exc
-    if payload.get("code") != 0:
-        raise FeishuError(f"飞书图片上传失败：{payload.get('msg') or payload}")
-    key = str((payload.get("data") or {}).get("image_key") or "")
-    if not key:
-        raise FeishuError("飞书图片上传响应缺少 image_key")
-    return key
-
-
 def send_card(card: dict, chat_id: str | None = None, cfg: FeishuConfig | None = None) -> str:
     """发送交互卡片，返回 message_id。"""
     cfg = cfg or load_config()
@@ -174,7 +129,6 @@ def build_alert_card(
     output: float | None,
     threshold: float | None,
     unit: str,
-    image_key: str,
     users: list[dict],
     detail_value: dict,
 ) -> dict:
@@ -197,7 +151,6 @@ def build_alert_card(
         },
         "elements": [
             {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
-            {"tag": "img", "img_key": image_key, "alt": {"tag": "plain_text", "content": "24 小时用量与产量趋势"}},
             {
                 "tag": "action",
                 "actions": [
@@ -223,7 +176,6 @@ def build_detail_card(
     output: float | None,
     threshold: float | None,
     unit: str,
-    image_key: str,
     users: list[dict],
 ) -> dict:
     at_text = _mentions(users)
@@ -244,7 +196,6 @@ def build_detail_card(
         },
         "elements": [
             {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
-            {"tag": "img", "img_key": image_key, "alt": {"tag": "plain_text", "content": "24 小时用量与产量趋势"}},
             {"tag": "note", "elements": [{"tag": "plain_text", "content": "数据来源：能源产效管理平台 · 按生产日小时数据"}]},
         ],
     }

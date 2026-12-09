@@ -163,23 +163,30 @@ def _production_lines_for(
     focus_meters: list[EnergyMeter],
     *,
     focused: bool,
+    node_code: str | None = None,
+    meter_line: ProductionLine | None = None,
 ) -> list[ProductionLine]:
     """本次用量对应的产量分母产线。
 
     · scope=line / 选中真实产线 → 该线；
+    · 选中绑定设备且设备指定了真实产线 → 该线；
+    · 选中单块仪表且仪表挂在真实产线 → 该线；
     · 选中辅机 / 类型 / 设备（非单线）→ 整个车间；
     · 水 / 汽（没有分线计量）→ 整个车间。
+
+    ⚠ v1.9.0：不要再用「焦点计量点恰好都在同一条线」去推断产量分母。
+      辅机 / 冰水机等设备的电表偶尔会挂在产线节点上，按电表推断会把产量
+      锁到那条线，产线停产时就显示没有产量。类型 / 设备口径按车间产量，
+      与 v1.8.1 的口径说明一致。
     """
     if line_code:
         return _lines_scope(line_code)
-    if focused:
-        line_ids = {
-            m.line_id
-            for m in focus_meters
-            if m.line_id and m.line and m.line.is_line
-        }
-        if len(line_ids) == 1:
-            return list(ProductionLine.objects.filter(pk__in=line_ids))
+    if meter_line is not None and meter_line.is_line:
+        return [meter_line]
+    if node_code:
+        node = ProductionLine.objects.filter(line_code=node_code).first()
+        if node is not None and node.is_line:
+            return [node]
     return _workshop_production_lines(workshop)
 
 
@@ -978,7 +985,14 @@ def usage_range(
             primary_unit = series[0]["unit"]
 
         # ── 产量 / 单耗（v1.8.1）──
-        prod_lines = _production_lines_for(workshop, None, focus_meters, focused=True)
+        prod_lines = _production_lines_for(
+            workshop,
+            None,
+            focus_meters,
+            focused=True,
+            node_code=node_code,
+            meter_line=meter.line if meter is not None else None,
+        )
         if granularity == "hour":
             prod_values, prod_unit = _production_hour_series(prod_lines, buckets)
         elif granularity == "month":

@@ -27,7 +27,7 @@ const form = reactive<EnergyUserPayload>({
   username: '',
   nickname: '',
   feishuOpenId: '',
-  lineCode: '',
+  lineCodes: [],
   roleName: '产线操作员',
   phone: '',
   email: '',
@@ -59,7 +59,7 @@ function resetForm() {
     username: '',
     nickname: '',
     feishuOpenId: '',
-    lineCode: '',
+    lineCodes: [],
     roleName: '产线操作员',
     phone: '',
     email: '',
@@ -79,7 +79,7 @@ function openEdit(row: EnergyUserRow) {
     username: row.username,
     nickname: row.nickname,
     feishuOpenId: row.feishuOpenId,
-    lineCode: row.lineCode,
+    lineCodes: [...row.lineCodes],
     roleName: row.roleName,
     phone: row.phone,
     email: row.email,
@@ -189,7 +189,14 @@ onMounted(loadLines);
           <el-input v-model="form.nickname" />
         </el-form-item>
         <el-form-item label="绑定产线">
-          <el-select v-model="form.lineCode" clearable filterable placeholder="请选择产线" style="width: 100%">
+          <el-select
+            v-model="form.lineCodes"
+            multiple
+            clearable
+            filterable
+            placeholder="可绑定多条产线"
+            style="width: 100%"
+          >
             <el-option
               v-for="l in lines"
               :key="l.code"

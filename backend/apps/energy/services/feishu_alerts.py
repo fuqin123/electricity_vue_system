@@ -7,7 +7,6 @@
 
 通知卡片包含：
   · 该小时的具体用量与产量、阈值；
-  · 24 小时「用量柱 + 产量线」趋势图（异常小时红色高亮）；
   · @ 对应产线负责人（EnergyUser 绑定该线且有飞书 open_id）。
 """
 
@@ -15,10 +14,10 @@ from __future__ import annotations
 
 import logging
 from datetime import date as date_cls
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 
-from django.db.models import Sum
+from django.db.models import Q, Sum
 
 from ..models import (
     EnergyHourly,
@@ -30,9 +29,7 @@ from ..models import (
     ProductionHourly,
     ProductionLine,
 )
-from . import business_day as B
 from . import feishu as FS
-from .feishu_chart import render_usage_chart_png
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +114,7 @@ def _users_for(line: ProductionLine | None) -> list[dict]:
         status=EnergyUser.STATUS_ENABLED, feishu_open_id__gt=""
     )
     if line is not None:
-        qs = qs.filter(line=line)
+        qs = qs.filter(Q(lines=line) | Q(line=line)).distinct()
     return [
         {"open_id": u.feishu_open_id, "name": u.nickname or u.username}
         for u in qs
@@ -143,13 +140,6 @@ def _notify(
     ).exists():
         return ""
 
-    prod_day = B.production_day(datetime.combine(stat_date, time(stat_hour)))
-    buckets = B.day_hours(prod_day)
-    usages = _usage_series(energy, buckets, line=line)
-    outputs = _output_series(buckets, line=line)
-    highlight = B.hour_index(prod_day, stat_date, stat_hour)
-    png = render_usage_chart_png(usages, outputs, highlight_index=highlight)
-    image_key = FS.upload_image(png, cfg=cfg)
     users = _users_for(line)
     detail = {
         "action": "detail",
@@ -167,7 +157,6 @@ def _notify(
         output=output,
         threshold=threshold,
         unit=UNIT[energy],
-        image_key=image_key,
         users=users,
         detail_value=detail,
     )
@@ -287,15 +276,9 @@ def detail_card_from_value(value: dict) -> dict:
     stat_date = date_cls.fromisoformat(str(value.get("date")))
     stat_hour = int(value.get("hour") or 0)
     line = ProductionLine.objects.filter(line_code=line_code).first() if line_code else None
-    prod_day = B.production_day(datetime.combine(stat_date, time(stat_hour)))
-    buckets = B.day_hours(prod_day)
-    usages = _usage_series(energy, buckets, line=line)
-    outputs = _output_series(buckets, line=line)
-    highlight = B.hour_index(prod_day, stat_date, stat_hour)
-    png = render_usage_chart_png(usages, outputs, highlight_index=highlight)
-    image_key = FS.upload_image(png, cfg=cfg)
-    usage = usages[highlight] if highlight is not None and 0 <= highlight < len(usages) else None
-    output = outputs[highlight] if highlight is not None and 0 <= highlight < len(outputs) else None
+    bucket = [(stat_date, stat_hour)]
+    usage = _usage_series(energy, bucket, line=line)[0]
+    output = _output_series(bucket, line=line)[0]
     threshold = {
         "electric": cfg.electric_threshold,
         "water": cfg.water_threshold,
@@ -312,6 +295,5 @@ def detail_card_from_value(value: dict) -> dict:
         output=float(output) if output is not None else None,
         threshold=float(threshold) if threshold is not None else None,
         unit=UNIT.get(energy, ""),
-        image_key=image_key,
         users=_users_for(line),
     )

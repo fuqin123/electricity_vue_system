@@ -1510,6 +1510,7 @@ export interface EnergyUserRow {
   username: string;
   nickname: string;
   feishuOpenId: string;
+  lineCodes: string[];
   lineCode: string;
   lineName: string;
   roleName: string;
@@ -1523,7 +1524,7 @@ export interface EnergyUserPayload {
   username: string;
   nickname?: string;
   feishuOpenId?: string;
-  lineCode?: string;
+  lineCodes?: string[];
   roleName?: string;
   phone?: string;
   email?: string;

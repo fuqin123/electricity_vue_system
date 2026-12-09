@@ -5383,25 +5383,36 @@ class FeishuTests(TestCase):
             "/api/admin/energy-users",
             data=json.dumps({
                 "username": "zhangsan", "nickname": "张三",
-                "feishuOpenId": "ou_test", "lineCode": self.line.line_code,
+                "feishuOpenId": "ou_test", "lineCodes": [self.line.line_code],
             }),
             content_type="application/json",
         )
         self.assertEqual(created.status_code, 200, created.content)
         pk = created.json()["row"]["id"]
+        self.assertEqual(created.json()["row"]["lineCodes"], [self.line.line_code])
         self.assertEqual(created.json()["row"]["lineName"], self.line.line_name)
 
         rows = client.get("/api/admin/energy-users").json()
         self.assertEqual(rows["total"], 1)
         self.assertEqual(rows["list"][0]["feishuOpenId"], "ou_test")
 
+        second = ProductionLine.objects.create(
+            line_code="V190-L2", line_name="通知测试二线",
+            node_type=ProductionLine.NODE_LINE, parent=self.ws,
+        )
         updated = client.put(
             f"/api/admin/energy-users/{pk}",
-            data=json.dumps({"nickname": "张三丰", "status": "disabled"}),
+            data=json.dumps({
+                "nickname": "张三丰", "status": "disabled",
+                "lineCodes": [self.line.line_code, second.line_code],
+            }),
             content_type="application/json",
         )
         self.assertEqual(updated.status_code, 200, updated.content)
         self.assertEqual(updated.json()["row"]["nickname"], "张三丰")
+        self.assertEqual(
+            updated.json()["row"]["lineCodes"], [self.line.line_code, second.line_code]
+        )
 
         deleted = client.delete(f"/api/admin/energy-users/{pk}")
         self.assertEqual(deleted.status_code, 200)
@@ -5419,8 +5430,7 @@ class FeishuTests(TestCase):
             stat_date=datetime(2026, 12, 9).date(), stat_hour=9,
             consumption=Decimal("50"), quality=EnergyHourly.Q_OK,
         )
-        with mock.patch.object(feishu_service, "upload_image", return_value="img_test"), \
-             mock.patch.object(feishu_service, "send_card", return_value="om_test") as send:
+        with mock.patch.object(feishu_service, "send_card", return_value="om_test") as send:
             result = feishu_alerts_service.scan(now=datetime(2026, 12, 9, 10, 5))
         self.assertEqual(result["sent"], 1, result)
         self.assertTrue(
@@ -5431,7 +5441,6 @@ class FeishuTests(TestCase):
         )
         card_text = json.dumps(send.call_args.args[0], ensure_ascii=False)
         self.assertIn("<at id=ou_owner></at>", card_text)
-        self.assertIn('"img_key": "img_test"', card_text)
         self.assertIn("50.000", card_text)
 
     def test_有产量或未开启时不发送(self):
@@ -5457,9 +5466,50 @@ class FeishuTests(TestCase):
         self.assertEqual(result2["sent"], 0)
         send2.assert_not_called()
 
-    def test_趋势图生成PNG(self):
-        from apps.energy.services.feishu_chart import render_usage_chart_png
 
-        png = render_usage_chart_png([1, 2, 3], [0, 1, 2], highlight_index=1)
-        self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-        self.assertGreater(len(png), 1000)
+class AuxFocusedProductionTests(TestCase):
+    """v1.9.0 补充：辅机 / 冰水机等非产线口径也要带出对应生产日的产量。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="AUX-L1", line_name="辅机测试一线",
+            node_type=ProductionLine.NODE_LINE, parent=cls.ws,
+        )
+        cls.aux = ProductionLine.objects.create(
+            line_code="AUX-N1", line_name="辅机单元",
+            node_type=ProductionLine.NODE_AUX, parent=cls.ws,
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-AUX", name="辅机测试网关", kind=EnergyGateway.KIND_MODBUS,
+            host="127.0.0.1", port=1,
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="AUX-E1", name="辅机冰水电表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw,
+            slave=1, register=1000, usage_type="辅机用电", device_name="冰水",
+        )
+        cls.day = datetime(2026, 12, 9).date()
+        EnergyHourly.objects.create(
+            meter=cls.meter, line=cls.aux, energy_type=cls.meter.energy_type,
+            stat_date=cls.day, stat_hour=8, consumption=Decimal("5"),
+            quality=EnergyHourly.Q_OK,
+        )
+        ProductionCaseHourly.objects.create(
+            line=cls.line, stat_date=cls.day, stat_hour=8,
+            standard_cases=Decimal("100"),
+        )
+
+    def test_辅机设备按日查询带出车间产量(self):
+        res = Client().get(
+            "/api/energy/range",
+            {
+                "date": "2026-12-09", "granularity": "day", "scope": "all",
+                "kind": "elec", "workshop": self.ws.line_code,
+                "usageType": "辅机用电", "device": "冰水",
+            },
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["production"]["values"], [100.0])
