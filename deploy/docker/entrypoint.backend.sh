@@ -112,9 +112,10 @@ fi
 if [ "${EEP_AUTO_SEED:-true}" = "true" ]; then
     # 两个 seed 都只补「库里没有的」，不覆盖后台改过的记录（source=admin），
     # 所以每次容器启动都可以重跑。
-    echo "[eep] seed_registry / seed_params..."
+    echo "[eep] seed_registry / seed_params / seed_product_codes..."
     python manage.py seed_registry
     python manage.py seed_params
+    python manage.py seed_product_codes
 fi
 
 echo "[eep] 启动主进程：$*"

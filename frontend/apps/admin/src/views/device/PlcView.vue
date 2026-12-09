@@ -191,10 +191,10 @@ function blankPoint() {
     startOffset: 0,
     bitOffset: null as number | null,
     dataType: 'uint32' as PlcPoint['dataType'],
-    role: 'bottle' as PlcPoint['role'],
+    role: 'case' as PlcPoint['role'],
     counterMode: 'cumulative' as PlcPoint['counterMode'],
     scale: 1,
-    unit: '瓶',
+    unit: '箱',
     maxHourly: null as number | null,
     enabled: true,
     sort: 0,
@@ -392,7 +392,7 @@ onMounted(loadDevices);
         </el-table-column>
         <el-table-column label="用途" width="150">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.role === 'bottle' || row.role === 'case' ? 'success' : 'info'">
+            <el-tag size="small" :type="row.role === 'case' ? 'success' : 'info'">
               {{ row.roleLabel }}
             </el-tag>
           </template>
@@ -513,9 +513,10 @@ onMounted(loadDevices);
         </el-form-item>
         <el-form-item label="点位用途">
           <el-select v-model="pointForm.role" style="width: 100%">
-            <el-option label="01 电眼 · 瓶数" value="bottle" />
             <el-option label="02 电眼 · 箱数" value="case" />
-            <el-option label="产品规格 ml" value="spec" />
+            <el-option label="品相采集" value="variety" />
+            <el-option label="容量采集" value="capacity" />
+            <el-option label="入数采集" value="in_count" />
           </el-select>
         </el-form-item>
         <el-form-item label="计数方式">

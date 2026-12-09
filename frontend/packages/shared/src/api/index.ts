@@ -67,7 +67,10 @@ import type {
   ProductionBindingTreeResult,
   ProductionBindingTypeNode,
   ProductionBindingWorkshopNode,
-  StandardCaseRule,
+  ProductCodesResult,
+  CapacityCodeRow,
+  InCountCodeRow,
+  VarietyCodeRow,
   EnergyPriceRow,
   ReportTemplate,
   StandardUnitOptions,
@@ -911,36 +914,52 @@ export const adminApi = {
     });
   },
 
-  /** 标箱换算规则（v1.8.1）：(入数, ml) → 设定值 */
-  async getStandardCaseRules(): Promise<StandardCaseRule[]> {
-    if (!useApi('admin.productionBindings')) return delay([], 100);
-    return request<StandardCaseRule[]>('/api/admin/standard-case-rules');
+  /** 生产编码映射（v1.9.1）：品相 / 容量（含标准入数）/ 入数 */
+  async getProductCodes(): Promise<ProductCodesResult> {
+    return request<ProductCodesResult>('/api/admin/product-codes');
   },
 
-  async createStandardCaseRule(payload: {
-    inCount: number;
-    ml: number;
-    factor: number;
-    remark?: string;
-  }): Promise<{ rule: StandardCaseRule }> {
-    return request<{ rule: StandardCaseRule }>('/api/admin/standard-case-rules/create', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+  async createProductCode(
+    kind: 'variety' | 'capacity' | 'inCount',
+    payload: {
+      code: number;
+      name?: string;
+      capacityMl?: number;
+      standardInCount?: number | null;
+      inCount?: number;
+      sort?: number;
+    }
+  ): Promise<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }> {
+    return request<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }>(
+      '/api/admin/product-codes/create',
+      { method: 'POST', body: JSON.stringify({ kind, ...payload }) }
+    );
   },
 
-  async updateStandardCaseRule(
+  async updateProductCode(
+    kind: 'variety' | 'capacity' | 'inCount',
     id: number,
-    payload: { inCount: number; ml: number; factor: number; remark?: string }
-  ): Promise<{ rule: StandardCaseRule }> {
-    return request<{ rule: StandardCaseRule }>(`/api/admin/standard-case-rules/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload)
-    });
+    payload: {
+      code?: number;
+      name?: string;
+      capacityMl?: number;
+      standardInCount?: number | null;
+      inCount?: number;
+      sort?: number;
+      enabled?: boolean;
+    }
+  ): Promise<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }> {
+    return request<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }>(
+      `/api/admin/product-codes/${kind}/${id}`,
+      { method: 'PUT', body: JSON.stringify(payload) }
+    );
   },
 
-  async deleteStandardCaseRule(id: number): Promise<{ deleted: number }> {
-    return request<{ deleted: number }>(`/api/admin/standard-case-rules/${id}`, {
+  async deleteProductCode(
+    kind: 'variety' | 'capacity' | 'inCount',
+    id: number
+  ): Promise<{ deleted: number }> {
+    return request<{ deleted: number }>(`/api/admin/product-codes/${kind}/${id}`, {
       method: 'DELETE'
     });
   },

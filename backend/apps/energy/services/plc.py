@@ -17,7 +17,6 @@
 from __future__ import annotations
 
 import logging
-import re
 import struct
 from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -25,6 +24,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from django.db import transaction
 
 from ..models import (
+    CapacityCode,
+    InCountCode,
     PlcDevice,
     PlcPoint,
     PlcReading,
@@ -32,7 +33,7 @@ from ..models import (
     ProductionCounterHourly,
     ProductionHourly,
     ProductionLine,
-    StandardCaseRule,
+    VarietyCode,
 )
 from . import data_quality as DQ
 
@@ -57,12 +58,8 @@ class PlcReadError(Exception):
     """PLC 连接 / 读取失败（带现场可读的原因）。"""
 
 
-#: v1.8.2：模拟规格每 4 小时切换一次（330 → 500 → 1000）
-SIMULATED_SPEC_CYCLE = (330, 500, 1000)
-SIMULATED_SPEC_HOURS = 4
-#: 未显式配置 sim_rate 时的默认速率（瓶数必须远大于箱数，按 12 入匹配）
+#: 未显式配置 sim_rate 时的默认速率（箱数每小时 1000）
 SIMULATED_DEFAULT_RATE = {
-    PlcPoint.ROLE_BOTTLE: Decimal("12000"),
     PlcPoint.ROLE_CASE: Decimal("1000"),
 }
 
@@ -70,15 +67,10 @@ SIMULATED_DEFAULT_RATE = {
 def simulated_value(point: PlcPoint, now: datetime) -> Decimal:
     """模拟读数。
 
-    · 规格点：每 4 小时在 330 / 500 / 1000 之间切换，便于验证标箱换算；
-    · 瓶数 / 箱数：默认瓶数 12000/h、箱数 1000/h（12 入），保证箱数明显小于瓶数；
-      现场可在点位里用「模拟速率」覆盖；
+    · 箱数：默认 1000/h（累计）；
+    · 品相 / 容量 / 入数：按点位配置的 sim_base（默认 0），便于联调编码映射；
     · 其他情况：`sim_base + sim_rate × 从 epoch 起的小时数`。
     """
-    if point.role == PlcPoint.ROLE_SPEC:
-        hours = int(now.timestamp() // 3600)
-        return Decimal(SIMULATED_SPEC_CYCLE[(hours // SIMULATED_SPEC_HOURS) % len(SIMULATED_SPEC_CYCLE)])
-
     rate = Decimal(point.sim_rate or 0)
     if rate == 0:
         rate = SIMULATED_DEFAULT_RATE.get(point.role, Decimal("0"))
@@ -201,24 +193,6 @@ def _round_cases(value: Decimal) -> Decimal:
     return value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
-def _line_ml(line_id: int) -> int | None:
-    """PLC 没有规格点时，退而解析产线当前产品名里的 ml（如「冰红茶 500ml」）。"""
-    product = (
-        ProductionLine.objects.filter(pk=line_id).values_list("product", flat=True).first() or ""
-    )
-    matched = re.search(r"(\d+)\s*ml", product, re.I)
-    return int(matched.group(1)) if matched else None
-
-
-def _case_factor(in_count: int | None, ml: int | None) -> tuple[Decimal, bool]:
-    """按 (入数, ml) 查标箱换算规则；未配置时按 1.0 兜底并明确标记未命中。"""
-    if in_count and ml:
-        rule = StandardCaseRule.objects.filter(in_count=in_count, ml=ml).first()
-        if rule is not None:
-            return Decimal(rule.factor), True
-    return Decimal("1"), False
-
-
 def collect_device(
     device: PlcDevice,
     *,
@@ -235,14 +209,22 @@ def collect_device(
     if not results:
         return {"ok": False, "points": 0, "failed": 0, "written": 0, "lines": [], "error": "没有启用的点位"}
 
-    # 每线累计：瓶数 / 箱数 / PLC 当前规格 ml
+    # 每线累计：箱数 + 当前品相 / 容量 / 入数编码（瞬时）
     line_roles: dict[int, dict[str, object]] = {}
     failed = 0
     notes: list[str] = []
+    code_roles = (PlcPoint.ROLE_VARIETY, PlcPoint.ROLE_CAPACITY, PlcPoint.ROLE_IN_COUNT)
 
     def bucket(line_id: int) -> dict[str, object]:
         return line_roles.setdefault(
-            line_id, {"bottle": Decimal(0), "case": Decimal(0), "counter": Decimal(0), "ml": None}
+            line_id,
+            {
+                "case": Decimal(0),
+                "case_seen": False,
+                "variety": None,
+                "capacity": None,
+                "in_count": None,
+            },
         )
 
     with transaction.atomic():
@@ -260,18 +242,27 @@ def collect_device(
                 )
                 continue
 
+            # 只有「箱数」是累计计数；品相 / 容量 / 入数是当前选择的编码，
+            # 不参与差值，也不受单次增量上限约束。
             delta = Decimal(0)
-            if point.counter_mode == PlcPoint.MODE_INSTANT:
-                delta = _scaled(value, point)
-            elif point.last_value is not None:
-                diff = value - point.last_value
-                if diff < 0:
-                    notes.append(f"{point.code} 累计值回退（{point.last_value}→{value}），只重置基准")
-                else:
-                    delta = _scaled(diff, point)
-            if point.max_hourly is not None and delta > Decimal(point.max_hourly):
-                notes.append(f"{point.code} 增量 {delta} 超过上限 {point.max_hourly}，未计入产量")
-                delta = Decimal(0)
+            case_valid = False
+            if point.role == PlcPoint.ROLE_CASE:
+                if point.counter_mode == PlcPoint.MODE_INSTANT:
+                    delta = _scaled(value, point)
+                    case_valid = True
+                elif point.last_value is not None:
+                    diff = value - point.last_value
+                    if diff < 0:
+                        notes.append(f"{point.code} 累计值回退（{point.last_value}→{value}），只重置基准")
+                    else:
+                        delta = _scaled(diff, point)
+                        # 真实的 0 增量是有效产量（停机一小时），必须照常写 0；
+                        # 但回退 / 超上限属于异常读数，不能伪装成 0 产量。
+                        case_valid = True
+                if point.max_hourly is not None and delta > Decimal(point.max_hourly):
+                    notes.append(f"{point.code} 增量 {delta} 超过上限 {point.max_hourly}，未计入产量")
+                    delta = Decimal(0)
+                    case_valid = False
 
             point.last_value = value
             point.last_at = now
@@ -291,89 +282,76 @@ def collect_device(
                     continue
                 seen_lines.add(bound.line_id)
                 slot = bucket(bound.line_id)
-                if point.role == PlcPoint.ROLE_SPEC:
-                    # 规格点是「当前选择」，不是增量：取最新值作为本小时的 ml
-                    slot["ml"] = int(value)
+                if point.role in code_roles:
+                    slot[point.role] = int(value)
                     continue
-                if delta <= 0:
-                    continue
-                if point.role == PlcPoint.ROLE_BOTTLE:
-                    slot["bottle"] = Decimal(slot["bottle"]) + delta
-                elif point.role == PlcPoint.ROLE_CASE:
-                    slot["case"] = Decimal(slot["case"]) + delta
-                else:
-                    slot["counter"] = Decimal(slot["counter"]) + delta
+                if point.role == PlcPoint.ROLE_CASE:
+                    if case_valid:
+                        slot["case_seen"] = True
+                    if delta > 0:
+                        slot["case"] = Decimal(slot["case"]) + delta
 
         written = 0
         for line_id, slot in line_roles.items():
-            bottle = Decimal(slot["bottle"])
-            cases = Decimal(slot["case"])
-            counter = Decimal(slot["counter"])
-            spec_ml = slot["ml"]
-            if bottle > 0 and cases <= 0:
-                # 只有 01 电眼（瓶数）时无法换算标箱，沿用旧的瓶数口径
-                counter += bottle
-                bottle = Decimal(0)
-            if bottle <= 0 and cases <= 0:
-                if counter <= 0:
-                    continue
-                row, created = ProductionHourly.objects.get_or_create(
-                    line_id=line_id,
-                    stat_date=stat_date,
-                    stat_hour=stat_hour,
-                    defaults={
-                        "output": counter,
-                        "quality": ProductionHourly.Q_OK,
-                        "source": ProductionHourly.SOURCE_PLC,
-                        "note": f"PLC {device.code} {now:%H:%M}",
-                    },
-                )
-                if not created:
-                    row.output = (row.output or Decimal(0)) + counter
-                    row.quality = ProductionHourly.Q_OK
-                    row.source = ProductionHourly.SOURCE_PLC
-                    row.note = f"PLC {device.code} {now:%H:%M}"
-                    row.save(update_fields=["output", "quality", "source", "note", "updated_at"])
-                written += 1
+            if not slot["case_seen"]:
                 continue
-
-            # 01/02 电眼都有：先累计计数参量，再按 (入数, ml) 换算标箱
-            counter_row, created = ProductionCounterHourly.objects.get_or_create(
-                line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
-                defaults={"bottles": Decimal(0), "cases": Decimal(0)},
+            cases = Decimal(slot["case"])
+            variety = (
+                VarietyCode.objects.filter(code=slot["variety"], enabled=True).first()
+                if slot["variety"] is not None else None
             )
-            counter_row.bottles = (counter_row.bottles or Decimal(0)) + bottle
+            capacity = (
+                CapacityCode.objects.filter(code=slot["capacity"], enabled=True).first()
+                if slot["capacity"] is not None else None
+            )
+            in_code = (
+                InCountCode.objects.filter(code=slot["in_count"], enabled=True).first()
+                if slot["in_count"] is not None else None
+            )
+            actual_in = in_code.in_count if in_code is not None else None
+            standard_in = capacity.standard_in_count if capacity is not None else None
+            matched = bool(variety and capacity and in_code and standard_in and standard_in > 0)
+
+            # v1.9.1：标箱 = 箱数 × 实际入数 ÷ 容量对应的标准入数
+            counter_row, _ = ProductionCounterHourly.objects.get_or_create(
+                line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
+                defaults={"cases": Decimal(0)},
+            )
             counter_row.cases = (counter_row.cases or Decimal(0)) + cases
-            if spec_ml is not None:
-                counter_row.ml = int(spec_ml)
-            if counter_row.cases > 0:
-                counter_row.in_count = int(
-                    (counter_row.bottles / counter_row.cases).quantize(
-                        Decimal("1"), rounding=ROUND_HALF_UP
-                    )
-                )
-            ml = counter_row.ml or _line_ml(line_id)
-            factor, matched = _case_factor(counter_row.in_count, ml)
-            counter_row.ml = ml
-            counter_row.factor = factor
+            counter_row.variety_code = slot["variety"]
+            counter_row.variety_name = variety.name if variety is not None else ""
+            counter_row.capacity_code = slot["capacity"]
+            counter_row.in_count_code = slot["in_count"]
+            counter_row.in_count = actual_in
+            counter_row.ml = capacity.capacity_ml if capacity is not None else None
+            counter_row.factor = Decimal(standard_in) if standard_in is not None else None
             counter_row.save()
 
-            standard_cases = _round_cases(counter_row.cases * factor)
+            standard_cases = Decimal(0)
+            if matched and counter_row.cases > 0 and actual_in is not None and standard_in:
+                standard_cases = _round_cases(
+                    counter_row.cases * Decimal(actual_in) / Decimal(standard_in)
+                )
             # v1.8.8：低于系统参数「小时单箱统计下限」的箱数按 0 写入。
-            # 停产时有人经过电眼会让这个小时多出 1—2 箱，留着会污染单耗统计；
-            # 阈值 0 = 不启用。
             threshold = DQ.min_hourly_cases()
             if threshold > 0 and Decimal(0) < standard_cases < Decimal(str(threshold)):
                 standard_cases = Decimal(0)
+
+            note = ""
+            if not matched:
+                note = "编码映射不完整（品相/容量/入数/标准入数），未计算标箱"
+                notes.append(f"{line_id} {note}")
+
             ProductionCaseHourly.objects.update_or_create(
                 line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
                 defaults={
                     "standard_cases": standard_cases,
-                    "in_count": counter_row.in_count,
-                    "ml": ml,
-                    "factor": factor,
+                    "variety_name": variety.name if variety is not None else "",
+                    "in_count": actual_in,
+                    "ml": capacity.capacity_ml if capacity is not None else None,
+                    "factor": Decimal(standard_in) if standard_in is not None else None,
                     "rule_matched": matched,
-                    "note": "" if matched else "未配置该入数/ml 的标箱换算，按 1.0 计",
+                    "note": note,
                 },
             )
             # 页面显示的产量统一取标箱数（覆盖写，避免重复累加）
@@ -394,8 +372,12 @@ def collect_device(
                 row.source = ProductionHourly.SOURCE_PLC
                 row.note = f"PLC {device.code} 标箱"
                 row.save(update_fields=["output", "quality", "source", "note", "updated_at"])
-            if not matched:
-                notes.append(f"{line_id} 未配置 {counter_row.in_count}入/{ml}ml 的标箱换算")
+
+            # 产线主数据「当前产品」= 品相 + 容量
+            if matched and variety is not None and capacity is not None:
+                ProductionLine.objects.filter(pk=line_id).update(
+                    product=f"{variety.name} {capacity.capacity_ml}"
+                )
             written += 1
 
     ok = failed == 0

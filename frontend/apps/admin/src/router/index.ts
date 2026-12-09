@@ -42,6 +42,12 @@ const routes: RouteRecordRaw[] = [
         component: () => import('@/views/production/ProductView.vue'),
         meta: { title: '班次与产品', desc: '班次时段定义与产品主数据' }
       },
+      {
+        path: 'production/code-map',
+        name: 'production-code-map',
+        component: () => import('@/views/production/CodeMapView.vue'),
+        meta: { title: '编码映射', desc: '品相 / 容量 / 入数 PLC 编码对照与标准入数' }
+      },
 
       /* ── 能源计量 ── */
       {

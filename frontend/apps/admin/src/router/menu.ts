@@ -29,7 +29,8 @@ export const menuTree: MenuNode[] = [
     icon: 'Grid',
     children: [
       { path: '/production/line', title: '产线主数据', icon: 'List' },
-      { path: '/production/product', title: '班次与产品', icon: 'Box' }
+      { path: '/production/product', title: '班次与产品', icon: 'Box' },
+      { path: '/production/code-map', title: '编码映射', icon: 'Connection' }
     ]
   },
   {

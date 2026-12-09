@@ -53,7 +53,9 @@ from apps.energy.models import (
     ProductionBindingWorkshop,
     ProductionCaseHourly,
     ProductionCounterHourly,
-    StandardCaseRule,
+    VarietyCode,
+    CapacityCode,
+    InCountCode,
     StandardUnitConsumption,
     SystemParam,
     VideoChannel,
@@ -4631,28 +4633,48 @@ class PlcProductionTests(TestCase):
             code="PLC-T1", name="测试 PLC", mode=PlcDevice.MODE_SIMULATED, host="127.0.0.1",
         )
         cls.point = PlcPoint.objects.create(
-            code="P-T1", name="灌装计数", device=cls.device, area=PlcPoint.AREA_DB,
+            code="P-T1", name="02 箱数", device=cls.device, area=PlcPoint.AREA_DB,
             db_number=1, start_offset=0, data_type=PlcPoint.DT_UINT32,
-            counter_mode=PlcPoint.MODE_CUMULATIVE, unit="瓶",
+            role=PlcPoint.ROLE_CASE,
+            counter_mode=PlcPoint.MODE_CUMULATIVE, unit="箱",
             sim_base=Decimal("1000"), sim_rate=Decimal("100"),
         )
+        # v1.9.1：品相 / 容量 / 入数编码点（瞬时值）+ 默认映射
+        cls.p_variety = PlcPoint.objects.create(
+            code="P-VARIETY", name="品相", device=cls.device, role=PlcPoint.ROLE_VARIETY,
+            counter_mode=PlcPoint.MODE_INSTANT, sim_base=0, sim_rate=0, unit="",
+        )
+        cls.p_capacity = PlcPoint.objects.create(
+            code="P-CAPACITY", name="容量", device=cls.device, role=PlcPoint.ROLE_CAPACITY,
+            counter_mode=PlcPoint.MODE_INSTANT, sim_base=0, sim_rate=0, unit="",
+        )
+        cls.p_in_count = PlcPoint.objects.create(
+            code="P-INCOUNT", name="入数", device=cls.device, role=PlcPoint.ROLE_IN_COUNT,
+            counter_mode=PlcPoint.MODE_INSTANT, sim_base=0, sim_rate=0, unit="",
+        )
+        cls.code_points = [cls.p_variety, cls.p_capacity, cls.p_in_count]
+        VarietyCode.objects.create(code=0, name="百事")
+        CapacityCode.objects.create(code=0, capacity_ml=300, standard_in_count=24)
+        InCountCode.objects.create(code=0, in_count=24)
         cls.b_ws = ProductionBindingWorkshop.objects.create(name="产量测试车间")
         cls.b_type = ProductionBindingType.objects.create(workshop=cls.b_ws, name="灌装产量")
         cls.b_device = ProductionBindingDevice.objects.create(
             type=cls.b_type, name="一线灌装", line=cls.line, counts_output=True,
         )
-        ProductionBindingAssignment.objects.create(device=cls.b_device, point=cls.point)
+        for p in (cls.point, *cls.code_points):
+            ProductionBindingAssignment.objects.create(device=cls.b_device, point=p)
 
     def setUp(self):
         ProductionHourly.objects.filter(line=self.line).delete()
         PlcReading.objects.all().delete()
-        self.point.refresh_from_db()
-        self.point.last_value = None
-        self.point.last_at = None
-        self.point.last_ok = None
-        self.point.last_error = ""
-        self.point.max_hourly = None
-        self.point.save()
+        for point in (self.point, *self.code_points):
+            point.refresh_from_db()
+            point.last_value = None
+            point.last_at = None
+            point.last_ok = None
+            point.last_error = ""
+            point.max_hourly = None
+            point.save()
 
     def _api(self, method: str, url: str, payload: dict | None = None):
         client = Client()
@@ -4742,50 +4764,36 @@ class PlcProductionTests(TestCase):
         self.point.refresh_from_db()
         self.assertIsNone(self.point.last_value)
 
-    def test_瓶数箱数加ml按规则换算标箱并分表存放(self):
-        self.point.enabled = False
-        self.point.save(update_fields=["enabled"])
-        bottle = PlcPoint.objects.create(
-            code="P-BOTTLE", name="01电眼瓶数", device=self.device, role=PlcPoint.ROLE_BOTTLE,
-            sim_base=0, sim_rate=1200, unit="瓶",
-        )
-        case = PlcPoint.objects.create(
-            code="P-CASE", name="02电眼箱数", device=self.device, role=PlcPoint.ROLE_CASE,
-            sim_base=0, sim_rate=100, unit="箱",
-        )
-        spec = PlcPoint.objects.create(
-            code="P-ML", name="规格ml", device=self.device, role=PlcPoint.ROLE_SPEC,
-            sim_base=330, sim_rate=0, unit="ml",
-        )
-        for p in (bottle, case, spec):
-            ProductionBindingAssignment.objects.create(device=self.b_device, point=p)
-
+    def test_箱数乘入数除标准入数换算标箱(self):
+        """v1.9.1：标箱 = 箱数 × 实际入数 ÷ 容量对应的标准入数。"""
+        CapacityCode.objects.filter(code=0).update(standard_in_count=15)
         t1 = datetime(2026, 11, 20, 10, 0, 0)
         t2 = t1 + timedelta(hours=1)
-        spec_ml = int(plc_service.simulated_value(spec, t2))
-        StandardCaseRule.objects.create(in_count=12, ml=spec_ml, factor=Decimal("1.25"))
         plc_service.collect_device(self.device, now=t1, force_simulated=True)
         plc_service.collect_device(self.device, now=t2, force_simulated=True)
 
         counter = ProductionCounterHourly.objects.get(
             line=self.line, stat_date=t1.date(), stat_hour=10
         )
-        self.assertEqual(counter.bottles, Decimal("1200.0"))
         self.assertEqual(counter.cases, Decimal("100.0"))
-        self.assertEqual(counter.in_count, 12)
-        self.assertEqual(counter.ml, spec_ml)
-        self.assertEqual(counter.factor, Decimal("1.2500"))
+        self.assertEqual(counter.in_count, 24)
+        self.assertEqual(counter.ml, 300)
+        self.assertEqual(counter.factor, Decimal("15"))
+        self.assertEqual(counter.variety_name, "百事")
 
         case_row = ProductionCaseHourly.objects.get(
             line=self.line, stat_date=t1.date(), stat_hour=10
         )
-        self.assertEqual(case_row.standard_cases, Decimal("125.0"))
+        # 100 箱 × 24 ÷ 15 = 160 标箱
+        self.assertEqual(case_row.standard_cases, Decimal("160"))
         self.assertTrue(case_row.rule_matched)
         self.assertEqual(
             ProductionHourly.objects.get(line=self.line, stat_date=t1.date(), stat_hour=10).output,
-            Decimal("125.0"),
+            Decimal("160"),
             "页面显示产量取标箱数",
         )
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.product, "百事 300", "产线当前产品 = 品相 + 容量")
 
     def test_低于统计下限的小时箱数按0入库(self):
         """v1.8.8：低于系统参数下限的小时箱数直接写 0，避免电眼误触污染统计。"""
@@ -4798,23 +4806,10 @@ class PlcProductionTests(TestCase):
                 "group": "数据质量",
             },
         )
-        self.point.enabled = False
-        self.point.save(update_fields=["enabled"])
-        bottle = PlcPoint.objects.create(
-            code="P-TH-B", name="阈值瓶数", device=self.device, role=PlcPoint.ROLE_BOTTLE,
-            sim_base=0, sim_rate=24, unit="瓶",
-        )
-        case = PlcPoint.objects.create(
-            code="P-TH-C", name="阈值箱数", device=self.device, role=PlcPoint.ROLE_CASE,
-            sim_base=0, sim_rate=2, unit="箱",
-        )
-        spec = PlcPoint.objects.create(
-            code="P-TH-ML", name="阈值规格", device=self.device, role=PlcPoint.ROLE_SPEC,
-            sim_base=330, sim_rate=0, unit="ml",
-        )
-        for p in (bottle, case, spec):
-            ProductionBindingAssignment.objects.create(device=self.b_device, point=p)
-        StandardCaseRule.objects.create(in_count=12, ml=330, factor=Decimal("1"))
+        # 箱数点位每小时 2 箱（映射后同为 2 标箱），低于下限 5
+        self.point.sim_base = Decimal("0")
+        self.point.sim_rate = Decimal("2")
+        self.point.save(update_fields=["sim_base", "sim_rate"])
 
         t1 = datetime(2026, 11, 20, 10, 0, 0)
         t2 = t1 + timedelta(hours=1)
@@ -4866,66 +4861,68 @@ class PlcProductionTests(TestCase):
         data = build_overview(datetime(2026, 11, 20, 10, 30))["workshop"]
         self.assertEqual(data["today"]["output"], 100)
 
-    def test_模拟默认瓶数远大于箱数且规格每4小时切换(self):
-        bottle = PlcPoint.objects.create(
-            code="P-DEF-B", name="默认瓶数", device=self.device, role=PlcPoint.ROLE_BOTTLE, sim_rate=0,
-        )
-        case = PlcPoint.objects.create(
-            code="P-DEF-C", name="默认箱数", device=self.device, role=PlcPoint.ROLE_CASE, sim_rate=0,
-        )
-        spec = PlcPoint.objects.create(
-            code="P-DEF-S", name="默认规格", device=self.device, role=PlcPoint.ROLE_SPEC,
-        )
-        t = datetime(2026, 11, 20, 10, 0, 0)
-        b0, b1 = plc_service.simulated_value(bottle, t), plc_service.simulated_value(bottle, t + timedelta(hours=1))
-        c0, c1 = plc_service.simulated_value(case, t), plc_service.simulated_value(case, t + timedelta(hours=1))
-        self.assertGreater(b1 - b0, c1 - c0, "瓶数增量必须明显大于箱数")
-        self.assertEqual(b1 - b0, Decimal("12000.000"))
-        self.assertEqual(c1 - c0, Decimal("1000.000"))
-        specs = {int(plc_service.simulated_value(spec, t + timedelta(hours=4 * i))) for i in range(3)}
-        self.assertEqual(specs, {330, 500, 1000})
-
-    def test_未配置标箱规则时按1倍兜底(self):
-        self.point.enabled = False
-        self.point.save(update_fields=["enabled"])
-        bottle = PlcPoint.objects.create(
-            code="P-B2", name="01电眼瓶数", device=self.device, role=PlcPoint.ROLE_BOTTLE,
-            sim_base=0, sim_rate=600, unit="瓶",
-        )
-        case = PlcPoint.objects.create(
-            code="P-C2", name="02电眼箱数", device=self.device, role=PlcPoint.ROLE_CASE,
-            sim_base=0, sim_rate=50, unit="箱",
-        )
-        for p in (bottle, case):
-            ProductionBindingAssignment.objects.create(device=self.b_device, point=p)
+    def test_编码点按瞬时值采集不计算差值(self):
+        """v1.9.1：品相 / 容量 / 入数是当前选择的无符号编码，不参与累计差值。"""
         t1 = datetime(2026, 11, 20, 10, 0, 0)
         plc_service.collect_device(self.device, now=t1, force_simulated=True)
         plc_service.collect_device(self.device, now=t1 + timedelta(hours=1), force_simulated=True)
+
+        for point in self.code_points:
+            values = list(
+                PlcReading.objects.filter(point=point).values_list("value", flat=True)
+            )
+            self.assertEqual(values, [Decimal("0"), Decimal("0")], f"{point.code} 应原样采集瞬时值")
+
+        counter = ProductionCounterHourly.objects.get(
+            line=self.line, stat_date=t1.date(), stat_hour=10
+        )
+        self.assertEqual(counter.variety_code, 0)
+        self.assertEqual(counter.capacity_code, 0)
+        self.assertEqual(counter.in_count_code, 0)
+
+    def test_未配置标准入数时标箱为0且标记映射不完整(self):
+        """v1.9.1：容量未配置标准入数时不兜底，标箱写 0 并标记映射不完整。"""
+        CapacityCode.objects.filter(code=0).update(standard_in_count=None)
+        t1 = datetime(2026, 11, 20, 10, 0, 0)
+        plc_service.collect_device(self.device, now=t1, force_simulated=True)
+        plc_service.collect_device(self.device, now=t1 + timedelta(hours=1), force_simulated=True)
+
         case_row = ProductionCaseHourly.objects.get(
             line=self.line, stat_date=t1.date(), stat_hour=10
         )
-        self.assertEqual(case_row.standard_cases, Decimal("50.0"))
+        self.assertEqual(case_row.standard_cases, Decimal("0"))
         self.assertFalse(case_row.rule_matched)
+        self.assertIn("编码映射不完整", case_row.note)
+        self.assertEqual(
+            ProductionHourly.objects.get(line=self.line, stat_date=t1.date(), stat_hour=10).output,
+            Decimal("0"),
+        )
 
-    def test_标箱规则接口CRUD(self):
+    def test_编码映射接口CRUD(self):
         created = self._api(
-            "post", "/api/admin/standard-case-rules/create",
-            {"inCount": 12, "ml": 330, "factor": 1.25, "remark": "测试"},
+            "post", "/api/admin/product-codes/create",
+            {"kind": "capacity", "code": 3, "capacityMl": 600, "standardInCount": 15},
         )
         self.assertEqual(created.status_code, 200, created.content)
-        rule = created.json()["rule"]
-        self.assertEqual(rule["factor"], 1.25)
-        rows = self._api("get", "/api/admin/standard-case-rules")
+        row = created.json()["row"]
+        self.assertEqual(row["standardInCount"], 15)
+
+        rows = self._api("get", "/api/admin/product-codes")
         self.assertEqual(rows.status_code, 200)
-        self.assertTrue(any(r["ml"] == 330 for r in rows.json()))
+        body = rows.json()
+        self.assertEqual(body["capacities"][0]["capacityMl"], 300)
+        self.assertTrue(any(r["code"] == 3 for r in body["capacities"]))
+
         updated = self._api(
-            "put", f"/api/admin/standard-case-rules/{rule['id']}",
-            {"inCount": 12, "ml": 330, "factor": 1.3},
+            "put", f"/api/admin/product-codes/capacity/{row['id']}",
+            {"standardInCount": 16},
         )
         self.assertEqual(updated.status_code, 200)
-        self.assertEqual(updated.json()["rule"]["factor"], 1.3)
-        deleted = self._api("delete", f"/api/admin/standard-case-rules/{rule['id']}")
+        self.assertEqual(updated.json()["row"]["standardInCount"], 16)
+
+        deleted = self._api("delete", f"/api/admin/product-codes/capacity/{row['id']}")
         self.assertEqual(deleted.status_code, 200)
+        self.assertFalse(CapacityCode.objects.filter(code=3).exists())
 
     def test_用量区间返回产量与单耗序列(self):
         case_row, _ = ProductionCaseHourly.objects.get_or_create(

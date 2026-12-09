@@ -1366,16 +1366,17 @@ class PlcPoint(models.Model):
         DT_BOOL: 1,
     }
 
-    # v1.8.1：同一个 PLC 设备上可能同时挂三类点——
-    #   01 电眼（瓶数）/ 02 电眼（箱数）/ 产品规格（ml，由现场人员选择）。
-    # v1.8.2：取消「普通计数」，现场每个产量点必须明确是 01 瓶数 / 02 箱数 / 规格 ml。
-    ROLE_BOTTLE = "bottle"
+    # v1.9.1：同一个 PLC 设备上有四个产量点——
+    #   02 电眼（箱数，累计）/ 品相编码 / 容量编码 / 入数编码（均为当前选择的瞬时无符号整数）。
     ROLE_CASE = "case"
-    ROLE_SPEC = "spec"
+    ROLE_VARIETY = "variety"
+    ROLE_CAPACITY = "capacity"
+    ROLE_IN_COUNT = "in_count"
     ROLE_CHOICES = [
-        (ROLE_BOTTLE, "01 电眼 · 瓶数"),
         (ROLE_CASE, "02 电眼 · 箱数"),
-        (ROLE_SPEC, "产品规格 ml"),
+        (ROLE_VARIETY, "品相采集"),
+        (ROLE_CAPACITY, "容量采集"),
+        (ROLE_IN_COUNT, "入数采集"),
     ]
 
     MODE_CUMULATIVE = "cumulative"
@@ -1398,8 +1399,8 @@ class PlcPoint(models.Model):
     )
     data_type = models.CharField("数据类型", max_length=12, choices=DATA_TYPE_CHOICES, default=DT_UINT32)
     role = models.CharField(
-        "点位用途", max_length=12, choices=ROLE_CHOICES, default=ROLE_BOTTLE,
-        help_text="01 瓶数 / 02 箱数 / 产品规格 ml；标箱产量需要瓶数 + 箱数（+ 可选规格）",
+        "点位用途", max_length=12, choices=ROLE_CHOICES, default=ROLE_CASE,
+        help_text="02 箱数 / 品相 / 容量 / 入数；箱数为累计计数，其余为当前选择的编码（瞬时）",
     )
     counter_mode = models.CharField(
         "计数方式", max_length=12, choices=COUNTER_MODE_CHOICES, default=MODE_CUMULATIVE
@@ -1558,37 +1559,11 @@ class ProductionBindingDevice(models.Model):
         return f"{self.type_id}/{self.name}"
 
 
-class StandardCaseRule(models.Model):
-    """标箱换算规则（v1.8.1）：`(入数, ml) → 设定值`。
-
-    现场示例：12 入（瓶/箱）+ 330ml → 设定值 1.25，标箱数 = 箱数 × 1.25（取整）。
-    由「能源配置管理 → 标准单耗配置 → 标箱换算」维护。
-    """
-
-    in_count = models.PositiveSmallIntegerField("入数（瓶/箱）")
-    ml = models.PositiveIntegerField("ml 数")
-    factor = models.DecimalField("设定值", max_digits=8, decimal_places=4, default=1)
-    remark = models.CharField("说明", max_length=200, blank=True, default="")
-    updated_at = models.DateTimeField("更新时间", auto_now=True)
-
-    class Meta:
-        db_table = "standard_case_rule"
-        ordering = ["ml", "in_count"]
-        verbose_name = "标箱换算规则"
-        verbose_name_plural = "标箱换算规则"
-        constraints = [
-            models.UniqueConstraint(fields=("in_count", "ml"), name="uk_standard_case_in_ml"),
-        ]
-
-    def __str__(self) -> str:
-        return f"{self.in_count}入/{self.ml}ml×{self.factor}"
-
-
 class ProductionCounterHourly(models.Model):
-    """计数参量表（v1.8.1）—— 与「标箱产量」分表存放。
+    """小时计数参量表（v1.9.1）。
 
-    记录每条产线每个小时的 01 电眼瓶数、02 电眼箱数、由两者得到的实际入数，
-    以及 PLC 上选择的 ml 与匹配到的设定值。原始读数仍在 `plc_reading`。
+    记录每条产线每个小时的 02 电眼箱数，以及 PLC 当前选择的
+    品相 / 容量 / 入数编码与映射后的值。原始读数仍在 `plc_reading`。
     """
 
     line = models.ForeignKey(
@@ -1596,11 +1571,14 @@ class ProductionCounterHourly(models.Model):
     )
     stat_date = models.DateField("日期")
     stat_hour = models.PositiveSmallIntegerField("小时")
-    bottles = models.DecimalField("瓶数", max_digits=18, decimal_places=1, default=0)
     cases = models.DecimalField("箱数", max_digits=18, decimal_places=1, default=0)
+    variety_code = models.PositiveSmallIntegerField("品相编码", null=True, blank=True)
+    variety_name = models.CharField("品相", max_length=64, blank=True, default="")
+    capacity_code = models.PositiveSmallIntegerField("容量编码", null=True, blank=True)
+    in_count_code = models.PositiveSmallIntegerField("入数编码", null=True, blank=True)
     in_count = models.PositiveSmallIntegerField("实际入数", null=True, blank=True)
-    ml = models.PositiveIntegerField("ml 数", null=True, blank=True)
-    factor = models.DecimalField("设定值", max_digits=8, decimal_places=4, null=True, blank=True)
+    ml = models.PositiveIntegerField("容量 ml", null=True, blank=True)
+    factor = models.DecimalField("标准入数", max_digits=8, decimal_places=4, null=True, blank=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
 
     class Meta:
@@ -1615,15 +1593,14 @@ class ProductionCounterHourly(models.Model):
         ]
 
     def __str__(self) -> str:
-        return f"{self.line_id} {self.stat_date} {self.stat_hour}时 瓶{self.bottles}/箱{self.cases}"
+        return f"{self.line_id} {self.stat_date} {self.stat_hour}时 箱{self.cases}"
 
 
 class ProductionCaseHourly(models.Model):
-    """标箱产量表（v1.8.1）—— 页面显示的正式产量。
+    """标箱产量表（v1.9.1）—— 页面显示的正式产量。
 
-    与 `production_counter_hourly` 分开：计数参量用于核对与换算，标箱产量用于
-    产量、单耗、达成率。`production_hourly.output` 保留为兼容字段，PLC 标箱
-    配置生效时会同步写为标箱数。
+    标箱数 = 箱数 × 实际入数 ÷ 容量对应的标准入数（四舍五入）。
+    `production_hourly.output` 同步写为标箱数。
     """
 
     line = models.ForeignKey(
@@ -1632,10 +1609,11 @@ class ProductionCaseHourly(models.Model):
     stat_date = models.DateField("日期")
     stat_hour = models.PositiveSmallIntegerField("小时")
     standard_cases = models.DecimalField("标箱数", max_digits=18, decimal_places=1, default=0)
+    variety_name = models.CharField("品相", max_length=64, blank=True, default="")
     in_count = models.PositiveSmallIntegerField("实际入数", null=True, blank=True)
-    ml = models.PositiveIntegerField("ml 数", null=True, blank=True)
-    factor = models.DecimalField("设定值", max_digits=8, decimal_places=4, null=True, blank=True)
-    rule_matched = models.BooleanField("命中换算规则", default=False)
+    ml = models.PositiveIntegerField("容量 ml", null=True, blank=True)
+    factor = models.DecimalField("标准入数", max_digits=8, decimal_places=4, null=True, blank=True)
+    rule_matched = models.BooleanField("映射完整", default=False)
     note = models.CharField("说明", max_length=200, blank=True, default="")
     updated_at = models.DateTimeField("更新时间", auto_now=True)
 
@@ -1846,3 +1824,64 @@ class FeishuAlertLog(models.Model):
 
     def __str__(self) -> str:
         return f"{self.stat_date} {self.stat_hour}时 {self.energy} {self.scope_key}"
+
+
+class VarietyCode(models.Model):
+    """品相编码映射（v1.9.1）：PLC 无符号整数 → 品相名称，前端可增删改。"""
+
+    code = models.PositiveSmallIntegerField("编码", unique=True)
+    name = models.CharField("品相名称", max_length=64)
+    sort = models.PositiveSmallIntegerField("排序", default=0)
+    enabled = models.BooleanField("启用", default=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "product_variety_code"
+        ordering = ["sort", "code"]
+        verbose_name = "品相编码"
+        verbose_name_plural = "品相编码"
+
+    def __str__(self) -> str:
+        return f"{self.code}：{self.name}"
+
+
+class CapacityCode(models.Model):
+    """容量编码映射（v1.9.1）：编码 → 容量 ml + 标准入数（标箱换算用）。"""
+
+    code = models.PositiveSmallIntegerField("编码", unique=True)
+    capacity_ml = models.PositiveIntegerField("容量 ml")
+    standard_in_count = models.PositiveSmallIntegerField(
+        "标准入数", null=True, blank=True,
+        help_text="标箱换算分母；为空时该容量暂不计算标箱，由前端维护",
+    )
+    sort = models.PositiveSmallIntegerField("排序", default=0)
+    enabled = models.BooleanField("启用", default=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "product_capacity_code"
+        ordering = ["sort", "code"]
+        verbose_name = "容量编码"
+        verbose_name_plural = "容量编码"
+
+    def __str__(self) -> str:
+        return f"{self.code}：{self.capacity_ml}ml"
+
+
+class InCountCode(models.Model):
+    """入数编码映射（v1.9.1）：编码 → 每箱瓶数。"""
+
+    code = models.PositiveSmallIntegerField("编码", unique=True)
+    in_count = models.PositiveSmallIntegerField("入数（瓶/箱）")
+    sort = models.PositiveSmallIntegerField("排序", default=0)
+    enabled = models.BooleanField("启用", default=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "product_in_count_code"
+        ordering = ["sort", "code"]
+        verbose_name = "入数编码"
+        verbose_name_plural = "入数编码"
+
+    def __str__(self) -> str:
+        return f"{self.code}：{self.in_count}"

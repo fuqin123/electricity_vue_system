@@ -657,7 +657,7 @@ export type PlcMode = 'snap7' | 'simulated';
 export type PlcArea = 'DB' | 'M' | 'I' | 'Q';
 export type PlcDataType = 'uint16' | 'int16' | 'uint32' | 'int32' | 'float32' | 'bool';
 export type PlcCounterMode = 'cumulative' | 'instant';
-export type PlcPointRole = 'counter' | 'bottle' | 'case' | 'spec';
+export type PlcPointRole = 'case' | 'variety' | 'capacity' | 'in_count';
 
 export interface PlcDevice {
   id: number;
@@ -747,14 +747,37 @@ export interface ProductionBindingPoint {
   enabled: boolean;
 }
 
-/** 标箱换算规则（v1.8.1）：(入数, ml) → 设定值 */
-export interface StandardCaseRule {
+/** 生产编码映射（v1.9.1）：品相 / 容量 / 入数 */
+export interface VarietyCodeRow {
   id: number;
+  code: number;
+  name: string;
+  sort: number;
+  enabled: boolean;
+}
+
+export interface CapacityCodeRow {
+  id: number;
+  code: number;
+  capacityMl: number;
+  /** 标箱换算分母；为空表示该容量暂不计算标箱 */
+  standardInCount: number | null;
+  sort: number;
+  enabled: boolean;
+}
+
+export interface InCountCodeRow {
+  id: number;
+  code: number;
   inCount: number;
-  ml: number;
-  factor: number;
-  remark: string;
-  updatedAt: string;
+  sort: number;
+  enabled: boolean;
+}
+
+export interface ProductCodesResult {
+  varieties: VarietyCodeRow[];
+  capacities: CapacityCodeRow[];
+  inCounts: InCountCodeRow[];
 }
 
 export interface ProductionBindingDeviceNode {
@@ -827,7 +850,7 @@ export interface PlcReadingRow {
   ok: boolean;
   error: string;
   hourDelta: number | null;
-  hourStatus: 'ok' | 'insufficient' | 'reset' | 'spec';
+  hourStatus: 'ok' | 'insufficient' | 'reset' | 'code' | 'spec';
   hourNote: string;
 }
 

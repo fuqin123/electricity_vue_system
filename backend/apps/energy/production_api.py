@@ -21,6 +21,8 @@ from django.views.decorators.http import require_GET, require_http_methods
 
 from .api import _binding_name, _binding_sort, _body, json_err, json_ok
 from .models import (
+    CapacityCode,
+    InCountCode,
     PlcDevice,
     PlcPoint,
     PlcReading,
@@ -29,7 +31,7 @@ from .models import (
     ProductionBindingType,
     ProductionBindingWorkshop,
     ProductionLine,
-    StandardCaseRule,
+    VarietyCode,
 )
 from .services import plc as PLC
 
@@ -740,90 +742,157 @@ def admin_prod_binding_device_points(request: HttpRequest, pk: int) -> JsonRespo
 
 
 # ══════════════════════════════════════════════════════════════
-#  标箱换算规则（v1.8.1）：(入数, ml) → 设定值
+#  生产编码映射（v1.9.1）：品相 / 容量 / 入数
 # ══════════════════════════════════════════════════════════════
 
 
-def _case_rule_json(rule: StandardCaseRule) -> dict:
+def _variety_json(row: VarietyCode) -> dict:
     return {
-        "id": rule.id,
-        "inCount": rule.in_count,
-        "ml": rule.ml,
-        "factor": float(rule.factor),
-        "remark": rule.remark,
-        "updatedAt": _fmt(rule.updated_at),
+        "id": row.id, "code": row.code, "name": row.name,
+        "sort": row.sort, "enabled": row.enabled,
     }
 
 
-def _case_rule_values(data: dict) -> dict:
-    try:
-        in_count = int(data.get("inCount") or data.get("in_count") or 0)
-        ml = int(data.get("ml") or 0)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("入数和 ml 必须是整数") from exc
-    if not 1 <= in_count <= 999:
-        raise ValueError("入数必须在 1—999 之间")
-    if not 1 <= ml <= 100000:
-        raise ValueError("ml 数必须在 1—100000 之间")
-    raw_factor = data.get("factor", 1)
-    from decimal import Decimal, InvalidOperation
-
-    try:
-        factor = Decimal(str(raw_factor if raw_factor not in (None, "") else 1))
-    except (InvalidOperation, ValueError) as exc:
-        raise ValueError("设定值必须是数字") from exc
-    if factor <= 0:
-        raise ValueError("设定值必须大于 0")
+def _capacity_json(row: CapacityCode) -> dict:
     return {
-        "in_count": in_count,
-        "ml": ml,
-        "factor": factor,
-        "remark": str(data.get("remark") or "")[:200],
+        "id": row.id, "code": row.code, "capacityMl": row.capacity_ml,
+        "standardInCount": row.standard_in_count,
+        "sort": row.sort, "enabled": row.enabled,
+    }
+
+
+def _in_count_json(row: InCountCode) -> dict:
+    return {
+        "id": row.id, "code": row.code, "inCount": row.in_count,
+        "sort": row.sort, "enabled": row.enabled,
     }
 
 
 @require_GET
-def admin_standard_case_rules(request: HttpRequest) -> JsonResponse:
-    rows = [_case_rule_json(r) for r in StandardCaseRule.objects.order_by("ml", "in_count")]
-    return json_ok(rows)
+def admin_product_codes(request: HttpRequest) -> JsonResponse:
+    """品相 / 容量 / 入数三张编码映射表（一次返回，前端分页签展示）。"""
+    return json_ok(
+        {
+            "varieties": [_variety_json(r) for r in VarietyCode.objects.all()],
+            "capacities": [_capacity_json(r) for r in CapacityCode.objects.all()],
+            "inCounts": [_in_count_json(r) for r in InCountCode.objects.all()],
+        }
+    )
+
+
+def _int_field(data: dict, key: str, *, minimum: int, maximum: int, label: str) -> int:
+    try:
+        value = int(data.get(key))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是整数") from exc
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{label}必须在 {minimum}—{maximum} 之间")
+    return value
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
-def admin_standard_case_rule_create(request: HttpRequest) -> JsonResponse:
+def admin_product_code_create(request: HttpRequest) -> JsonResponse:
+    body = _body(request)
+    kind = str(body.get("kind") or "").strip()
     try:
-        values = _case_rule_values(_body(request))
-        if StandardCaseRule.objects.filter(in_count=values["in_count"], ml=values["ml"]).exists():
-            return json_err("该入数 + ml 的规则已存在", status=409)
-        rule = StandardCaseRule.objects.create(**values)
+        if kind == "variety":
+            code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+            name = str(body.get("name") or "").strip()[:64]
+            if not name:
+                raise ValueError("品相名称不能为空")
+            if VarietyCode.objects.filter(code=code).exists():
+                return json_err(f"品相编码已存在：{code}", status=409)
+            row = VarietyCode.objects.create(code=code, name=name, sort=int(body.get("sort") or 0))
+            return json_ok({"row": _variety_json(row)})
+        if kind == "capacity":
+            code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+            ml = _int_field(body, "capacityMl", minimum=1, maximum=100000, label="容量 ml")
+            std = body.get("standardInCount")
+            std_value = None if std in (None, "") else _int_field(
+                body, "standardInCount", minimum=1, maximum=999, label="标准入数"
+            )
+            if CapacityCode.objects.filter(code=code).exists():
+                return json_err(f"容量编码已存在：{code}", status=409)
+            row = CapacityCode.objects.create(
+                code=code, capacity_ml=ml, standard_in_count=std_value,
+                sort=int(body.get("sort") or 0),
+            )
+            return json_ok({"row": _capacity_json(row)})
+        if kind == "inCount":
+            code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+            in_count = _int_field(body, "inCount", minimum=1, maximum=999, label="入数")
+            if InCountCode.objects.filter(code=code).exists():
+                return json_err(f"入数编码已存在：{code}", status=409)
+            row = InCountCode.objects.create(code=code, in_count=in_count, sort=int(body.get("sort") or 0))
+            return json_ok({"row": _in_count_json(row)})
     except ValueError as exc:
         return json_err(str(exc))
-    return json_ok({"rule": _case_rule_json(rule)})
+    return json_err(f"未知映射类型：{kind}")
 
 
 @csrf_exempt
 @require_http_methods(["PUT", "DELETE"])
-def admin_standard_case_rule_detail(request: HttpRequest, pk: int) -> JsonResponse:
-    rule = StandardCaseRule.objects.filter(pk=pk).first()
-    if rule is None:
-        return json_err(f"标箱换算规则不存在：{pk}", status=404)
+def admin_product_code_detail(request: HttpRequest, kind: str, pk: int) -> JsonResponse:
+    model = {"variety": VarietyCode, "capacity": CapacityCode, "inCount": InCountCode}.get(kind)
+    if model is None:
+        return json_err(f"未知映射类型：{kind}", status=404)
+    row = model.objects.filter(pk=pk).first()
+    if row is None:
+        return json_err(f"映射不存在：{pk}", status=404)
     if request.method == "DELETE":
-        rule.delete()
+        row.delete()
         return json_ok({"deleted": pk})
+    body = _body(request)
     try:
-        values = _case_rule_values(_body(request))
-        if (
-            StandardCaseRule.objects.filter(in_count=values["in_count"], ml=values["ml"])
-            .exclude(pk=rule.pk)
-            .exists()
-        ):
-            return json_err("该入数 + ml 的规则已存在", status=409)
-        for key, value in values.items():
-            setattr(rule, key, value)
-        rule.save()
+        if kind == "variety":
+            if "code" in body:
+                row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+            if "name" in body:
+                name = str(body.get("name") or "").strip()[:64]
+                if not name:
+                    raise ValueError("品相名称不能为空")
+                row.name = name
+            if "sort" in body:
+                row.sort = int(body.get("sort") or 0)
+            if "enabled" in body:
+                row.enabled = bool(body.get("enabled"))
+            if VarietyCode.objects.exclude(pk=row.pk).filter(code=row.code).exists():
+                return json_err(f"品相编码已存在：{row.code}", status=409)
+            row.save()
+            return json_ok({"row": _variety_json(row)})
+        if kind == "capacity":
+            if "code" in body:
+                row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+            if "capacityMl" in body:
+                row.capacity_ml = _int_field(body, "capacityMl", minimum=1, maximum=100000, label="容量 ml")
+            if "standardInCount" in body:
+                std = body.get("standardInCount")
+                row.standard_in_count = None if std in (None, "") else _int_field(
+                    body, "standardInCount", minimum=1, maximum=999, label="标准入数"
+                )
+            if "sort" in body:
+                row.sort = int(body.get("sort") or 0)
+            if "enabled" in body:
+                row.enabled = bool(body.get("enabled"))
+            if CapacityCode.objects.exclude(pk=row.pk).filter(code=row.code).exists():
+                return json_err(f"容量编码已存在：{row.code}", status=409)
+            row.save()
+            return json_ok({"row": _capacity_json(row)})
+        if "code" in body:
+            row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
+        if "inCount" in body:
+            row.in_count = _int_field(body, "inCount", minimum=1, maximum=999, label="入数")
+        if "sort" in body:
+            row.sort = int(body.get("sort") or 0)
+        if "enabled" in body:
+            row.enabled = bool(body.get("enabled"))
+        if InCountCode.objects.exclude(pk=row.pk).filter(code=row.code).exists():
+            return json_err(f"入数编码已存在：{row.code}", status=409)
+        row.save()
+        return json_ok({"row": _in_count_json(row)})
     except ValueError as exc:
         return json_err(str(exc))
-    return json_ok({"rule": _case_rule_json(rule)})
 
 
 # ══════════════════════════════════════════════════════════════
@@ -905,8 +974,13 @@ def admin_plc_readings(request: HttpRequest) -> JsonResponse:
 
         for key, items in buckets.items():
             p = items[0].point
-            if p.role == PlcPoint.ROLE_SPEC:
-                delta_map[key] = {"hourDelta": None, "hourStatus": "spec", "hourNote": "规格点不计算差值"}
+            if p.role in (
+                PlcPoint.ROLE_VARIETY, PlcPoint.ROLE_CAPACITY, PlcPoint.ROLE_IN_COUNT
+            ):
+                delta_map[key] = {
+                    "hourDelta": None, "hourStatus": "code",
+                    "hourNote": "编码采集点不计算差值",
+                }
                 continue
             if p.counter_mode == PlcPoint.MODE_INSTANT:
                 delta_map[key] = {
