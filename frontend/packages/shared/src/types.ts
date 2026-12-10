@@ -654,8 +654,8 @@ export interface AdminOverview {
    ══════════════════════════════════════════════════════════════ */
 
 export type PlcMode = 'snap7' | 'simulated';
-export type PlcArea = 'DB' | 'M' | 'I' | 'Q';
-export type PlcDataType = 'uint16' | 'int16' | 'uint32' | 'int32' | 'float32' | 'bool';
+export type PlcArea = 'DB' | 'M' | 'I' | 'Q' | 'V';
+export type PlcDataType = 'byte' | 'uint16' | 'int16' | 'uint32' | 'int32' | 'float32' | 'bool';
 export type PlcCounterMode = 'cumulative' | 'instant';
 export type PlcPointRole = 'case' | 'variety' | 'capacity' | 'in_count';
 

@@ -326,7 +326,7 @@ def _apply_point_fields(point: PlcPoint, data: dict) -> None:
     if "area" in data:
         area = str(data.get("area") or "").strip().upper()
         if area not in dict(PlcPoint.AREA_CHOICES):
-            raise ValueError("存储区必须是 DB / M / I / Q")
+            raise ValueError("存储区必须是 DB / M / I / Q / V")
         point.area = area
     if "dbNumber" in data or "db_number" in data:
         raw = data.get("dbNumber") if "dbNumber" in data else data.get("db_number")

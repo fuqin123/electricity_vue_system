@@ -1336,13 +1336,16 @@ class PlcPoint(models.Model):
     AREA_M = "M"
     AREA_I = "I"
     AREA_Q = "Q"
+    AREA_V = "V"
     AREA_CHOICES = [
         (AREA_DB, "DB 数据块"),
         (AREA_M, "M 位存储区"),
         (AREA_I, "I 输入区"),
         (AREA_Q, "Q 输出区"),
+        (AREA_V, "V 变量存储区（VB）"),
     ]
 
+    DT_BYTE = "byte"
     DT_UINT16 = "uint16"
     DT_INT16 = "int16"
     DT_UINT32 = "uint32"
@@ -1350,6 +1353,7 @@ class PlcPoint(models.Model):
     DT_FLOAT32 = "float32"
     DT_BOOL = "bool"
     DATA_TYPE_CHOICES = [
+        (DT_BYTE, "字节（1 字节无符号，0—255）"),
         (DT_UINT16, "16 位无符号整数（2 字节）"),
         (DT_INT16, "16 位有符号整数（2 字节）"),
         (DT_UINT32, "32 位无符号整数（4 字节）"),
@@ -1358,6 +1362,7 @@ class PlcPoint(models.Model):
         (DT_BOOL, "布尔位（1 字节内按位取）"),
     ]
     SIZE_BY_TYPE = {
+        DT_BYTE: 1,
         DT_UINT16: 2,
         DT_INT16: 2,
         DT_UINT32: 4,
@@ -1439,9 +1444,11 @@ class PlcPoint(models.Model):
 
     @property
     def address(self) -> str:
-        """给页面与排障用的一行地址，如 `DB1.DBD0` / `M10.0`。"""
+        """给页面与排障用的一行地址，如 `DB1.DBD0` / `M10.0` / `VB12`。"""
         if self.area == self.AREA_DB:
             prefix = f"DB{self.db_number or 1}."
+        elif self.area == self.AREA_V:
+            prefix = "VB"
         else:
             prefix = self.area
         if self.data_type == self.DT_BOOL:

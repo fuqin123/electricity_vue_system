@@ -1,6 +1,6 @@
 """产量 PLC 采集（v1.8.0）。
 
-现场设备是西门子 **S7-200 SMART**，通过以太网（默认 102 端口）读取 DB / M / I / Q 区。
+现场设备是西门子 **S7-200 SMART**，通过以太网（默认 102 端口）读取 DB / M / I / Q / V 区。
 传输层用 `python-snap7>=3`（纯 Python，不再需要 `snap7.dll`）；没有 PLC 时用
 `PlcDevice.mode = simulated` 生成可重复的递增数据，页面、绑定、采集链路都能先跑通。
 
@@ -43,6 +43,7 @@ Q3 = Decimal("0.001")
 
 #: 库内数据类型 → struct 解码格式（S7 为大端）
 _STRUCT_FMT = {
+    PlcPoint.DT_BYTE: ">B",
     PlcPoint.DT_UINT16: ">H",
     PlcPoint.DT_INT16: ">h",
     PlcPoint.DT_UINT32: ">I",
@@ -99,10 +100,13 @@ def decode_value(raw: bytes, point: PlcPoint) -> Decimal:
 
 def _read_raw(client, point: PlcPoint) -> bytes:
     """从 snap7 Client 读取点位原始字节。"""
-    if point.area == PlcPoint.AREA_DB:
-        return bytes(client.db_read(int(point.db_number or 1), int(point.start_offset), point.size))
-
     from snap7.type import Area
+
+    if point.area in (PlcPoint.AREA_DB, PlcPoint.AREA_V):
+        # S7-200 SMART 的 V 区在协议上就是 DB1（VB302 → DB1.DBB302），
+        # 现场验证过的读法统一用 read_area(Area.DB, db_number, start, size)。
+        db_number = int(point.db_number or 1) if point.area == PlcPoint.AREA_DB else 1
+        return bytes(client.read_area(Area.DB, db_number, int(point.start_offset), point.size))
 
     area = getattr(Area, _S7_AREA.get(point.area, "DB"))
     return bytes(client.read_area(area, 0, int(point.start_offset), point.size))

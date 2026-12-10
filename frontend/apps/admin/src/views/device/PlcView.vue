@@ -1,7 +1,7 @@
 /**
  * PlcView —— PLC 产量采集设备（v1.8.0）
  *
- * 现场为西门子 S7-200 SMART，通过以太网 102 端口读取 DB / M / I / Q 区。
+ * 现场为西门子 S7-200 SMART，通过以太网 102 端口读取 DB / M / I / Q / V 区。
  * 目前没有 PLC 时把 `采集模式` 选成「模拟数据」即可跑通设备、点位、试读、
  * 产量绑定与小时产量整条链路；设备接入后改成「真实 PLC」并填 IP 即可。
  *
@@ -490,6 +490,7 @@ onMounted(loadDevices);
             <el-option label="M 位存储区" value="M" />
             <el-option label="I 输入区" value="I" />
             <el-option label="Q 输出区" value="Q" />
+            <el-option label="V 变量区（VB）" value="V" />
           </el-select>
         </el-form-item>
         <el-form-item v-if="pointForm.area === 'DB'" label="DB 号">
@@ -500,6 +501,7 @@ onMounted(loadDevices);
         </el-form-item>
         <el-form-item label="数据类型">
           <el-select v-model="pointForm.dataType" style="width: 100%">
+            <el-option label="字节（0—255）" value="byte" />
             <el-option label="16 位无符号整数" value="uint16" />
             <el-option label="16 位有符号整数" value="int16" />
             <el-option label="32 位无符号整数" value="uint32" />

@@ -5080,6 +5080,24 @@ class PlcProductionTests(TestCase):
         plc_service.collect_device(self.device, now=t1 + timedelta(hours=1), force_simulated=True)
         self.assertFalse(ProductionHourly.objects.filter(line=self.line).exists())
 
+    def test_V区字节点位按DB1读取并解码(self):
+        """v1.9.1：S7-200 SMART 的 VBx 在协议上就是 DB1.DBBx。"""
+        from snap7.type import Area
+
+        point = PlcPoint(
+            code="P-VB-U", name="VB 字节", device=self.device,
+            area=PlcPoint.AREA_V, start_offset=302, data_type=PlcPoint.DT_BYTE,
+        )
+        self.assertEqual(point.address, "VB302")
+        self.assertEqual(point.size, 1)
+        self.assertEqual(plc_service.decode_value(bytes([1]), point), Decimal("1.000"))
+
+        client = mock.Mock()
+        client.read_area.return_value = bytearray([1])
+        raw = plc_service._read_raw(client, point)
+        client.read_area.assert_called_once_with(Area.DB, 1, 302, 1)
+        self.assertEqual(raw, bytes([1]))
+
     def test_PLC设备与点位接口CRUD与试读(self):
         created = self._api(
             "post",
@@ -5101,9 +5119,22 @@ class PlcProductionTests(TestCase):
         self.assertEqual(point.status_code, 200, point.content)
         self.assertEqual(point.json()["point"]["address"], "DB1.0")
 
+        # v1.9.1：字节类型 + V 变量区（VBx 按 DB1.DBBx 读取）
+        vb_point = self._api(
+            "post",
+            "/api/admin/plc-points/create",
+            {
+                "deviceId": device_id, "code": "P-VB", "name": "VB 字节点位",
+                "area": "V", "startOffset": 12, "dataType": "byte",
+            },
+        )
+        self.assertEqual(vb_point.status_code, 200, vb_point.content)
+        self.assertEqual(vb_point.json()["point"]["address"], "VB12")
+        self.assertEqual(vb_point.json()["point"]["dataTypeLabel"], "字节（1 字节无符号，0—255）")
+
         rows = self._api("get", "/api/admin/plc-points", {"device": device_id})
         self.assertEqual(rows.status_code, 200)
-        self.assertEqual(len(rows.json()), 1)
+        self.assertEqual(len(rows.json()), 2)
 
         tested = self._api("post", f"/api/admin/plc-devices/{device_id}/test", {"simulate": True})
         self.assertEqual(tested.status_code, 200, tested.content)
