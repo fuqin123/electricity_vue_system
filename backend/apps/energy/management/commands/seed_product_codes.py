@@ -1,7 +1,7 @@
 """登记品相 / 容量 / 入数编码默认映射（v1.9.1，幂等）。
 
 只补缺失编码，不覆盖后台已改过的名称 / 容量 / 入数；
-「标准入数」默认留空，由现场在「生产管理 → 编码映射」按实际瓶型填写。
+容量「标准入数」默认 15，现场可在「生产管理 → 编码映射」按实际瓶型修改。
 
     python manage.py seed_product_codes
     python manage.py seed_product_codes --show
@@ -18,14 +18,14 @@ VARIETY = [
     (5, "苹果"), (6, "葡萄"), (7, "西瓜"), (8, "荔枝"), (9, "香蕉"), (10, "无糖青柠"),
 ]
 CAPACITY = [
-    (0, 300), (1, 330), (2, 500), (3, 600),
-    (4, 680), (5, 1000), (6, 1500), (7, 2000),
+    (0, 300, 15), (1, 330, 15), (2, 500, 15), (3, 600, 15),
+    (4, 680, 15), (5, 1000, 15), (6, 1500, 15), (7, 2000, 15),
 ]
 IN_COUNT = [(0, 24), (1, 12), (2, 8)]
 
 
 class Command(BaseCommand):
-    help = "登记品相 / 容量 / 入数编码映射（默认标准入数留空）"
+    help = "登记品相 / 容量 / 入数编码映射（容量默认标准入数 15）"
 
     def add_arguments(self, parser):
         parser.add_argument("--show", action="store_true", help="打印当前全部映射")
@@ -37,9 +37,14 @@ class Command(BaseCommand):
                 code=code, defaults={"name": name, "sort": sort}
             )
             created += 1 if made else 0
-        for sort, (code, ml) in enumerate(CAPACITY):
+        for sort, (code, ml, standard_in) in enumerate(CAPACITY):
             _, made = CapacityCode.objects.get_or_create(
-                code=code, defaults={"capacity_ml": ml, "sort": sort}
+                code=code,
+                defaults={
+                    "capacity_ml": ml,
+                    "standard_in_count": standard_in,
+                    "sort": sort,
+                },
             )
             created += 1 if made else 0
         for sort, (code, value) in enumerate(IN_COUNT):

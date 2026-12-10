@@ -316,6 +316,16 @@ def collect_device(
             standard_in = capacity.standard_in_count if capacity is not None else None
             matched = bool(variety and capacity and in_code and standard_in and standard_in > 0)
 
+            missing = []
+            if variety is None:
+                missing.append("品相")
+            if capacity is None:
+                missing.append("容量")
+            if in_code is None:
+                missing.append("入数")
+            if standard_in is None or standard_in <= 0:
+                missing.append("标准入数")
+
             # v1.9.1：标箱 = 箱数 × 实际入数 ÷ 容量对应的标准入数
             counter_row, _ = ProductionCounterHourly.objects.get_or_create(
                 line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
@@ -343,8 +353,10 @@ def collect_device(
 
             note = ""
             if not matched:
-                note = "编码映射不完整（品相/容量/入数/标准入数），未计算标箱"
-                notes.append(f"{line_id} {note}")
+                note = f"编码映射不完整（缺少{'、'.join(missing)}），未计算标箱"
+                notes.append(
+                    f"{line_id} 编码 {slot['variety']}/{slot['capacity']}/{slot['in_count']}：{note}"
+                )
 
             ProductionCaseHourly.objects.update_or_create(
                 line_id=line_id, stat_date=stat_date, stat_hour=stat_hour,
@@ -377,8 +389,9 @@ def collect_device(
                 row.note = f"PLC {device.code} 标箱"
                 row.save(update_fields=["output", "quality", "source", "note", "updated_at"])
 
-            # 产线主数据「当前产品」= 品相 + 容量
-            if matched and variety is not None and capacity is not None:
+            # 产线主数据「当前产品」= 品相 + 容量；不依赖标准入数是否配置，
+            # 避免映射不完整时产品名也一直停在旧值。
+            if variety is not None and capacity is not None:
                 ProductionLine.objects.filter(pk=line_id).update(
                     product=f"{variety.name} {capacity.capacity_ml}"
                 )
