@@ -4840,6 +4840,48 @@ class PlcProductionTests(TestCase):
         self.line.refresh_from_db()
         self.assertEqual(self.line.product, "七喜 500")
 
+    def test_小时箱数差值回写对应PLC的VD200(self):
+        """每次算出小时箱数后写 VD200，写的是箱数差值，不是标箱值。"""
+        VarietyCode.objects.update_or_create(code=2, defaults={"name": "七喜"})
+        CapacityCode.objects.update_or_create(
+            code=2, defaults={"capacity_ml": 500, "standard_in_count": 15}
+        )
+        InCountCode.objects.update_or_create(code=2, defaults={"in_count": 8})
+        for point in self.code_points:
+            point.sim_base = Decimal("2")
+            point.sim_rate = Decimal("0")
+            point.save(update_fields=["sim_base", "sim_rate"])
+
+        self.device.mode = PlcDevice.MODE_SNAP7
+        self.device.host = "127.0.0.1"
+        self.device.save(update_fields=["mode", "host"])
+
+        def results(case_value: str):
+            return [
+                {"point": self.point, "value": Decimal(case_value), "error": ""},
+                *[
+                    {"point": p, "value": Decimal("2"), "error": ""}
+                    for p in self.code_points
+                ],
+            ]
+
+        t1 = datetime(2026, 11, 20, 10, 0, 0)
+        with mock.patch.object(
+            plc_service, "read_points", side_effect=[results("1000"), results("1296")]
+        ), mock.patch.object(plc_service, "_write_hourly_cases") as write:
+            plc_service.collect_device(self.device, now=t1)
+            plc_service.collect_device(self.device, now=t1 + timedelta(hours=1))
+
+        write.assert_called_once_with(self.device, Decimal("296.0"))
+        case_row = ProductionCaseHourly.objects.get(
+            line=self.line, stat_date=t1.date(), stat_hour=10
+        )
+        self.assertEqual(case_row.standard_cases, Decimal("158"), "标箱值不能写进 VD200")
+        self.assertEqual(
+            plc_service._hourly_cases_payload(Decimal("296")),
+            bytearray(struct.pack(">i", 296)),
+        )
+
     def test_种子命令为容量补齐默认标准入数15(self):
         call_command("seed_product_codes", stdout=StringIO())
         self.assertEqual(CapacityCode.objects.get(code=2).standard_in_count, 15)

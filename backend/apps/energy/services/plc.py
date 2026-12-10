@@ -9,7 +9,8 @@
   · 瞬时值：本次读数就是本区间产量，直接累加（只在 PLC 已经按区间计数时使用）；
   · 负数 / 超过单次上限的增量视为换表 / 归零 / 尖峰，**不写产量**，只重置基准；
   · 一个 PLC 点可以被多个绑定设备引用，增量按设备分别落到其 `line`；没有
-    `line` 或 `counts_output=False` 的设备只采集、不计产。
+    `line` 或 `counts_output=False` 的设备只采集、不计产；
+  · 每次算出小时箱数后，把该小时的箱数差值回写到对应 PLC 的 VD200（不写标箱值）。
 
 ⚠ 采集只在后台/命令行触发，接口层不直接连 PLC —— Web 请求不能被设备超时拖住。
 """
@@ -40,6 +41,10 @@ from . import data_quality as DQ
 logger = logging.getLogger(__name__)
 
 Q3 = Decimal("0.001")
+
+#: 每小时箱数差值回写地址：VD200（S7-200 SMART 的 V 区按 DB1 读写）
+HOURLY_CASES_DB = 1
+HOURLY_CASES_OFFSET = 200
 
 #: 库内数据类型 → struct 解码格式（S7 为大端）
 _STRUCT_FMT = {
@@ -112,7 +117,8 @@ def _read_raw(client, point: PlcPoint) -> bytes:
     return bytes(client.read_area(area, 0, int(point.start_offset), point.size))
 
 
-def _read_snap7(device: PlcDevice, points: list[PlcPoint]) -> list[dict]:
+def _connect_client(device: PlcDevice):
+    """建立一台西门子 PLC 的 snap7 连接（读取与回写共用同一套参数）。"""
     if not device.host:
         raise PlcReadError("PLC IP 未配置")
     try:
@@ -138,6 +144,18 @@ def _read_snap7(device: PlcDevice, points: list[PlcPoint]) -> list[dict]:
                 client.set_timeout(timeout)
             except Exception:  # noqa: BLE001 - 超时设置失败不阻断读取
                 pass
+        return client
+    except Exception:
+        try:
+            client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+
+
+def _read_snap7(device: PlcDevice, points: list[PlcPoint]) -> list[dict]:
+    client = _connect_client(device)
+    try:
         out: list[dict] = []
         for point in points:
             try:
@@ -148,6 +166,28 @@ def _read_snap7(device: PlcDevice, points: list[PlcPoint]) -> list[dict]:
             except Exception as exc:  # noqa: BLE001 - 单点失败不拖垮整台 PLC
                 out.append({"point": point, "value": None, "error": str(exc)})
         return out
+    finally:
+        try:
+            client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _hourly_cases_payload(cases: Decimal) -> bytearray:
+    """VD200 的写入内容：32 位有符号整数（S7-200 SMART 的 VD = DB1.DBD）。"""
+    value = int(Decimal(cases).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return bytearray(struct.pack(">i", value))
+
+
+def _write_hourly_cases(device: PlcDevice, cases: Decimal) -> None:
+    """把本小时的箱数差值写到对应 PLC 的 VD200。
+
+    V 区在 S7-200 SMART 协议上就是 DB1，VD200 = DB1.DBD200；
+    只写小时箱数差值，不写标箱值。写入失败由调用方记录，不反向影响采集。
+    """
+    client = _connect_client(device)
+    try:
+        client.db_write(HOURLY_CASES_DB, HOURLY_CASES_OFFSET, _hourly_cases_payload(cases))
     finally:
         try:
             client.disconnect()
@@ -215,6 +255,7 @@ def collect_device(
 
     # 每线累计：箱数 + 当前品相 / 容量 / 入数编码（瞬时）
     line_roles: dict[int, dict[str, object]] = {}
+    hourly_cases_by_line: dict[int, Decimal] = {}
     failed = 0
     notes: list[str] = []
     code_roles = (PlcPoint.ROLE_VARIETY, PlcPoint.ROLE_CAPACITY, PlcPoint.ROLE_IN_COUNT)
@@ -340,6 +381,9 @@ def collect_device(
             counter_row.ml = capacity.capacity_ml if capacity is not None else None
             counter_row.factor = Decimal(standard_in) if standard_in is not None else None
             counter_row.save()
+            if slot["case_seen"]:
+                # 记录这一小时该线的箱数合计（重跑时也保持不变），回写 VD200 用
+                hourly_cases_by_line[line_id] = counter_row.cases
 
             standard_cases = Decimal(0)
             if matched and counter_row.cases > 0 and actual_in is not None and standard_in:
@@ -396,6 +440,25 @@ def collect_device(
                     product=f"{variety.name} {capacity.capacity_ml}"
                 )
             written += 1
+
+    # 小时箱数差值回写对应 PLC 的 VD200（不写标箱值）。
+    # 通常一台 PLC 对应一条线；同一 PLC 上有多条线时写合计。
+    if (
+        hourly_cases_by_line
+        and not force_simulated
+        and device.mode != PlcDevice.MODE_SIMULATED
+    ):
+        total_cases = sum(hourly_cases_by_line.values(), Decimal(0))
+        try:
+            _write_hourly_cases(device, total_cases)
+        except Exception as exc:  # noqa: BLE001 - 回写失败不能反向影响产量入库
+            notes.append(f"VD{HOURLY_CASES_OFFSET} 回写失败：{exc}")
+            logger.warning(
+                "PLC %s 小时箱数回写 VD%s 失败：%s",
+                device.code,
+                HOURLY_CASES_OFFSET,
+                exc,
+            )
 
     ok = failed == 0
     error = "" if ok else f"{failed}/{len(results)} 个点位读取失败"
