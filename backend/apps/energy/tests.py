@@ -21,6 +21,7 @@ from apps.energy.collectors.base import BaseCollector, CollectResult, get_path
 from apps.energy.collectors.modbus_rtu import ModbusRtuOverTcpCollector, decode_registers
 from apps.energy.management.commands import collect
 from apps.energy.management.commands import collect_production
+from apps.energy.management.commands import collect_production_realtime
 from apps.energy.management.commands.ingest_production import write_production
 from apps.energy import api
 from apps.energy.models import (
@@ -53,6 +54,7 @@ from apps.energy.models import (
     ProductionBindingWorkshop,
     ProductionCaseHourly,
     ProductionCounterHourly,
+    ProductionRealtime,
     VarietyCode,
     CapacityCode,
     InCountCode,
@@ -4669,6 +4671,7 @@ class PlcProductionTests(TestCase):
 
     def setUp(self):
         ProductionHourly.objects.filter(line=self.line).delete()
+        ProductionRealtime.objects.filter(line=self.line).delete()
         PlcReading.objects.all().delete()
         for point in (self.point, *self.code_points):
             point.refresh_from_db()
@@ -4676,8 +4679,13 @@ class PlcProductionTests(TestCase):
             point.last_at = None
             point.last_ok = None
             point.last_error = ""
+            point.realtime_last_value = None
+            point.realtime_last_at = None
             point.max_hourly = None
             point.save()
+        self.device.refresh_from_db()
+        self.device.last_realtime_at = None
+        self.device.save(update_fields=["last_realtime_at"])
 
     def _api(self, method: str, url: str, payload: dict | None = None):
         client = Client()
@@ -4840,8 +4848,8 @@ class PlcProductionTests(TestCase):
         self.line.refresh_from_db()
         self.assertEqual(self.line.product, "七喜 500")
 
-    def test_小时箱数差值回写对应PLC的VD200(self):
-        """每次算出小时箱数后写 VD200，写的是箱数差值，不是标箱值。"""
+    def test_10分钟实时采集独立基准并回写VD200与VD204(self):
+        """实时采集不碰小时基准，写实时表，并回写本小时累计/10分钟差值。"""
         VarietyCode.objects.update_or_create(code=2, defaults={"name": "七喜"})
         CapacityCode.objects.update_or_create(
             code=2, defaults={"capacity_ml": 500, "standard_in_count": 15}
@@ -4855,6 +4863,10 @@ class PlcProductionTests(TestCase):
         self.device.mode = PlcDevice.MODE_SNAP7
         self.device.host = "127.0.0.1"
         self.device.save(update_fields=["mode", "host"])
+        # 小时基准保持一个明显的旧值，实时采集不能改它
+        self.point.last_value = Decimal("5000")
+        self.point.last_at = datetime(2026, 11, 20, 9, 0, 0)
+        self.point.save(update_fields=["last_value", "last_at"])
 
         def results(case_value: str):
             return [
@@ -4865,21 +4877,86 @@ class PlcProductionTests(TestCase):
                 ],
             ]
 
-        t1 = datetime(2026, 11, 20, 10, 0, 0)
+        times = [
+            datetime(2026, 11, 20, 10, 0, 0),
+            datetime(2026, 11, 20, 10, 10, 0),
+            datetime(2026, 11, 20, 11, 0, 0),
+            datetime(2026, 11, 20, 11, 10, 0),
+        ]
         with mock.patch.object(
-            plc_service, "read_points", side_effect=[results("1000"), results("1296")]
-        ), mock.patch.object(plc_service, "_write_hourly_cases") as write:
-            plc_service.collect_device(self.device, now=t1)
-            plc_service.collect_device(self.device, now=t1 + timedelta(hours=1))
+            plc_service,
+            "read_points",
+            side_effect=[results("1000"), results("1296"), results("1300"), results("1302")],
+        ), mock.patch.object(plc_service, "_write_realtime_cases") as write:
+            for moment in times:
+                plc_service.collect_device_realtime(self.device, now=moment)
 
-        write.assert_called_once_with(self.device, Decimal("296.0"))
-        case_row = ProductionCaseHourly.objects.get(
-            line=self.line, stat_date=t1.date(), stat_hour=10
+        self.point.refresh_from_db()
+        self.assertEqual(self.point.last_value, Decimal("5000"), "实时采集不能改小时基准")
+        self.assertEqual(self.point.realtime_last_value, Decimal("1302.000"))
+
+        rows = list(ProductionRealtime.objects.order_by("stat_time"))
+        self.assertEqual([r.stat_hour for r in rows], [10, 10, 11])
+        self.assertEqual([r.cases for r in rows], [Decimal("296.000"), Decimal("4.000"), Decimal("2.000")])
+        self.assertEqual(
+            [r.hour_cases for r in rows],
+            [Decimal("296.000"), Decimal("300.000"), Decimal("2.000")],
+            "跨整点后本小时累计应重新从 0 开始",
         )
-        self.assertEqual(case_row.standard_cases, Decimal("158"), "标箱值不能写进 VD200")
+        self.assertEqual(
+            [c.args for c in write.call_args_list],
+            [
+                (self.device, Decimal("296.000"), Decimal("296.000")),
+                (self.device, Decimal("300.000"), Decimal("4.000")),
+                (self.device, Decimal("2.000"), Decimal("2.000")),
+            ],
+        )
+        # 实时采集不写小时产量/标箱表
+        self.assertFalse(ProductionCounterHourly.objects.exists())
+        self.assertFalse(ProductionCaseHourly.objects.exists())
+        self.assertFalse(ProductionHourly.objects.exists())
         self.assertEqual(
             plc_service._hourly_cases_payload(Decimal("296")),
             bytearray(struct.pack(">i", 296)),
+        )
+
+    def test_实时回写同时写VD200本小时累计与VD204十分钟差值(self):
+        class FakeClient:
+            def __init__(self):
+                self.store = {}
+
+            def db_write(self, db_number, start, data):
+                self.store[(db_number, start)] = bytes(data)
+
+            def disconnect(self):
+                pass
+
+        fake = FakeClient()
+        with mock.patch.object(plc_service, "_connect_client", return_value=fake):
+            plc_service._write_realtime_cases(
+                self.device, Decimal("300"), Decimal("4")
+            )
+
+        self.assertEqual(
+            fake.store[(plc_service.HOURLY_CASES_DB, plc_service.HOURLY_CASES_OFFSET)],
+            struct.pack(">i", 300),
+        )
+        self.assertEqual(
+            fake.store[(plc_service.HOURLY_CASES_DB, plc_service.REALTIME_CASES_OFFSET)],
+            struct.pack(">i", 4),
+        )
+
+    def test_实时采集按10分钟节拍判断是否到期(self):
+        cmd = collect_production_realtime.Command()
+        now = datetime(2026, 11, 20, 10, 10, 0)
+        self.device.last_realtime_at = now
+        self.device.save(update_fields=["last_realtime_at"])
+        self.assertEqual(
+            cmd._due_devices([self.device], now=now + timedelta(minutes=5)), []
+        )
+        self.assertEqual(
+            cmd._due_devices([self.device], now=now + timedelta(minutes=10)),
+            [self.device],
         )
 
     def test_种子命令为容量补齐默认标准入数15(self):

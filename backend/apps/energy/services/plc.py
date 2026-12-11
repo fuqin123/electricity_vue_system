@@ -10,7 +10,9 @@
   · 负数 / 超过单次上限的增量视为换表 / 归零 / 尖峰，**不写产量**，只重置基准；
   · 一个 PLC 点可以被多个绑定设备引用，增量按设备分别落到其 `line`；没有
     `line` 或 `counts_output=False` 的设备只采集、不计产；
-  · 每次算出小时箱数后，把该小时的箱数差值回写到对应 PLC 的 VD200（不写标箱值）。
+  · 小时采集只负责小时箱数 / 标箱，不写 PLC；
+  · 10 分钟实时采集用独立基准，写 `production_realtime`，并把
+    当前小时累计箱数写 VD200、最近 10 分钟箱数差值写 VD204（不写标箱值）。
 
 ⚠ 采集只在后台/命令行触发，接口层不直接连 PLC —— Web 请求不能被设备超时拖住。
 """
@@ -23,6 +25,7 @@ from datetime import datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 from django.db import transaction
+from django.db.models import Sum
 
 from ..models import (
     CapacityCode,
@@ -34,6 +37,7 @@ from ..models import (
     ProductionCounterHourly,
     ProductionHourly,
     ProductionLine,
+    ProductionRealtime,
     VarietyCode,
 )
 from . import data_quality as DQ
@@ -42,9 +46,13 @@ logger = logging.getLogger(__name__)
 
 Q3 = Decimal("0.001")
 
-#: 每小时箱数差值回写地址：VD200（S7-200 SMART 的 V 区按 DB1 读写）
+#: 回写地址：VD200 = 当前小时累计箱数，VD204 = 最近 10 分钟箱数差值
 HOURLY_CASES_DB = 1
 HOURLY_CASES_OFFSET = 200
+REALTIME_CASES_OFFSET = 204
+
+#: 产量实时采集节拍（秒）
+REALTIME_INTERVAL_SECONDS = 600
 
 #: 库内数据类型 → struct 解码格式（S7 为大端）
 _STRUCT_FMT = {
@@ -179,15 +187,24 @@ def _hourly_cases_payload(cases: Decimal) -> bytearray:
     return bytearray(struct.pack(">i", value))
 
 
-def _write_hourly_cases(device: PlcDevice, cases: Decimal) -> None:
-    """把本小时的箱数差值写到对应 PLC 的 VD200。
+def _write_realtime_cases(
+    device: PlcDevice, hour_cases: Decimal, slot_cases: Decimal
+) -> None:
+    """把当前小时累计箱数与最近 10 分钟箱数差值写到对应 PLC。
 
-    V 区在 S7-200 SMART 协议上就是 DB1，VD200 = DB1.DBD200；
-    只写小时箱数差值，不写标箱值。写入失败由调用方记录，不反向影响采集。
+    V 区在 S7-200 SMART 协议上就是 DB1：
+      · VD200 = 当前小时累计箱数；
+      · VD204 = 最近 10 分钟箱数差值。
+    只写箱数，不写标箱值；写入失败由调用方记录，不反向影响采集。
     """
     client = _connect_client(device)
     try:
-        client.db_write(HOURLY_CASES_DB, HOURLY_CASES_OFFSET, _hourly_cases_payload(cases))
+        client.db_write(
+            HOURLY_CASES_DB, HOURLY_CASES_OFFSET, _hourly_cases_payload(hour_cases)
+        )
+        client.db_write(
+            HOURLY_CASES_DB, REALTIME_CASES_OFFSET, _hourly_cases_payload(slot_cases)
+        )
     finally:
         try:
             client.disconnect()
@@ -255,7 +272,6 @@ def collect_device(
 
     # 每线累计：箱数 + 当前品相 / 容量 / 入数编码（瞬时）
     line_roles: dict[int, dict[str, object]] = {}
-    hourly_cases_by_line: dict[int, Decimal] = {}
     failed = 0
     notes: list[str] = []
     code_roles = (PlcPoint.ROLE_VARIETY, PlcPoint.ROLE_CAPACITY, PlcPoint.ROLE_IN_COUNT)
@@ -381,9 +397,6 @@ def collect_device(
             counter_row.ml = capacity.capacity_ml if capacity is not None else None
             counter_row.factor = Decimal(standard_in) if standard_in is not None else None
             counter_row.save()
-            if slot["case_seen"]:
-                # 记录这一小时该线的箱数合计（重跑时也保持不变），回写 VD200 用
-                hourly_cases_by_line[line_id] = counter_row.cases
 
             standard_cases = Decimal(0)
             if matched and counter_row.cases > 0 and actual_in is not None and standard_in:
@@ -441,25 +454,6 @@ def collect_device(
                 )
             written += 1
 
-    # 小时箱数差值回写对应 PLC 的 VD200（不写标箱值）。
-    # 通常一台 PLC 对应一条线；同一 PLC 上有多条线时写合计。
-    if (
-        hourly_cases_by_line
-        and not force_simulated
-        and device.mode != PlcDevice.MODE_SIMULATED
-    ):
-        total_cases = sum(hourly_cases_by_line.values(), Decimal(0))
-        try:
-            _write_hourly_cases(device, total_cases)
-        except Exception as exc:  # noqa: BLE001 - 回写失败不能反向影响产量入库
-            notes.append(f"VD{HOURLY_CASES_OFFSET} 回写失败：{exc}")
-            logger.warning(
-                "PLC %s 小时箱数回写 VD%s 失败：%s",
-                device.code,
-                HOURLY_CASES_OFFSET,
-                exc,
-            )
-
     ok = failed == 0
     error = "" if ok else f"{failed}/{len(results)} 个点位读取失败"
     if ok:
@@ -479,6 +473,208 @@ def collect_device(
         "written": written,
         "lines": list(line_roles.keys()),
         "error": error,
+    }
+
+
+def collect_device_realtime(
+    device: PlcDevice,
+    *,
+    now: datetime | None = None,
+    force_simulated: bool = False,
+) -> dict:
+    """读取一台 PLC 的产量点位，按 10 分钟节拍写实时表并回写 PLC。
+
+    与小时采集 `collect_device` 完全独立：
+      · 差值基准用 `PlcPoint.realtime_last_value / realtime_last_at`，
+        不碰小时采集的 `last_value / last_at`，避免把小时差值切碎；
+      · 不写 `production_hourly / production_counter_hourly / production_case_hourly`；
+      · VD200 写当前小时累计箱数，VD204 写本次 10 分钟箱数差值。
+    """
+    now = now or datetime.now()
+    results = read_points(device, now=now, force_simulated=force_simulated)
+    if not results:
+        return {
+            "ok": False, "points": 0, "failed": 0, "written": 0,
+            "lines": [], "error": "没有启用的点位",
+        }
+
+    line_roles: dict[int, dict[str, object]] = {}
+    case_point_lines: set[int] = set()
+    failed = 0
+    notes: list[str] = []
+    code_roles = (PlcPoint.ROLE_VARIETY, PlcPoint.ROLE_CAPACITY, PlcPoint.ROLE_IN_COUNT)
+
+    def bucket(line_id: int) -> dict[str, object]:
+        return line_roles.setdefault(
+            line_id,
+            {
+                "cases": Decimal(0),
+                "case_seen": False,
+                "interval_start": None,
+                "variety": None,
+                "capacity": None,
+                "in_count": None,
+            },
+        )
+
+    with transaction.atomic():
+        for item in results:
+            point: PlcPoint = item["point"]
+            value: Decimal | None = item["value"]
+            error = item["error"]
+            if value is None:
+                failed += 1
+                notes.append(f"{point.code} 读取失败：{error}")
+                continue
+
+            prev_at = point.realtime_last_at
+            prev_value = point.realtime_last_value
+            delta = Decimal(0)
+            case_valid = False
+            if point.role == PlcPoint.ROLE_CASE:
+                if point.counter_mode == PlcPoint.MODE_INSTANT:
+                    delta = _scaled(value, point)
+                    case_valid = True
+                elif prev_value is not None:
+                    diff = value - prev_value
+                    if diff < 0:
+                        notes.append(
+                            f"{point.code} 实时累计值回退（{prev_value}→{value}），只重置基准"
+                        )
+                    else:
+                        delta = _scaled(diff, point)
+                        case_valid = True
+                if point.max_hourly is not None and delta > Decimal(point.max_hourly):
+                    notes.append(
+                        f"{point.code} 增量 {delta} 超过上限 {point.max_hourly}，未计入实时产量"
+                    )
+                    delta = Decimal(0)
+                    case_valid = False
+
+            point.realtime_last_value = value
+            point.realtime_last_at = now
+            point.save(
+                update_fields=["realtime_last_value", "realtime_last_at", "updated_at"]
+            )
+
+            seen_lines: set[int] = set()
+            for assignment in point.production_assignments.select_related("device").all():
+                bound = assignment.device
+                if not bound.counts_output or bound.line_id is None:
+                    continue
+                if bound.line_id in seen_lines:
+                    continue
+                seen_lines.add(bound.line_id)
+                slot = bucket(bound.line_id)
+                if point.role in code_roles:
+                    slot[point.role] = int(value)
+                    continue
+                if point.role == PlcPoint.ROLE_CASE:
+                    case_point_lines.add(bound.line_id)
+                    if not case_valid:
+                        continue
+                    slot["case_seen"] = True
+                    slot["cases"] = Decimal(slot["cases"]) + delta
+                    interval_start = prev_at or now
+                    current_start = slot["interval_start"]
+                    if current_start is None or interval_start < current_start:
+                        slot["interval_start"] = interval_start
+
+        write_back: dict[int, tuple[Decimal, Decimal]] = {}
+        for line_id, slot in line_roles.items():
+            if not slot["case_seen"]:
+                continue
+            interval_start = slot["interval_start"] or now
+            # 对齐到 10 分钟槽：同槽内的失败重试更新同一行，不会把已写入的
+            # 10 分钟差值又覆盖成 0。
+            stat_time = now.replace(
+                minute=(now.minute // 10) * 10, second=0, microsecond=0
+            )
+            stat_date = interval_start.date()
+            stat_hour = interval_start.hour
+            cases = Decimal(slot["cases"])
+
+            variety = (
+                VarietyCode.objects.filter(code=slot["variety"], enabled=True).first()
+                if slot["variety"] is not None else None
+            )
+            capacity = (
+                CapacityCode.objects.filter(code=slot["capacity"], enabled=True).first()
+                if slot["capacity"] is not None else None
+            )
+            in_code = (
+                InCountCode.objects.filter(code=slot["in_count"], enabled=True).first()
+                if slot["in_count"] is not None else None
+            )
+            actual_in = in_code.in_count if in_code is not None else None
+            standard_in = capacity.standard_in_count if capacity is not None else None
+
+            row, _ = ProductionRealtime.objects.get_or_create(
+                line_id=line_id,
+                stat_time=stat_time,
+                defaults={
+                    "cases": Decimal(0),
+                    "stat_date": stat_date,
+                    "stat_hour": stat_hour,
+                },
+            )
+            row.cases = (row.cases or Decimal(0)) + cases
+            row.stat_date = stat_date
+            row.stat_hour = stat_hour
+            row.variety_code = slot["variety"]
+            row.variety_name = variety.name if variety is not None else ""
+            row.capacity_code = slot["capacity"]
+            row.in_count_code = slot["in_count"]
+            row.in_count = actual_in
+            row.ml = capacity.capacity_ml if capacity is not None else None
+            row.factor = Decimal(standard_in) if standard_in is not None else None
+            row.save()
+
+            hour_total = (
+                ProductionRealtime.objects.filter(
+                    line_id=line_id, stat_date=stat_date, stat_hour=stat_hour
+                ).aggregate(total=Sum("cases"))["total"]
+                or Decimal(0)
+            )
+            row.hour_cases = hour_total
+            row.save(update_fields=["hour_cases", "updated_at"])
+            write_back[line_id] = (hour_total, row.cases)
+
+    # 只有「所有有箱数点位的线都算出了有效差值」才回写，避免写半截数据。
+    if (
+        write_back
+        and set(write_back) == case_point_lines
+        and not force_simulated
+        and device.mode != PlcDevice.MODE_SIMULATED
+    ):
+        hour_total = sum((item[0] for item in write_back.values()), Decimal(0))
+        slot_total = sum((item[1] for item in write_back.values()), Decimal(0))
+        try:
+            _write_realtime_cases(device, hour_total, slot_total)
+        except Exception as exc:  # noqa: BLE001 - 回写失败不能反向影响实时入库
+            notes.append(f"VD{HOURLY_CASES_OFFSET}/VD{REALTIME_CASES_OFFSET} 回写失败：{exc}")
+            logger.warning(
+                "PLC %s 实时箱数回写 VD%s/VD%s 失败：%s",
+                device.code,
+                HOURLY_CASES_OFFSET,
+                REALTIME_CASES_OFFSET,
+                exc,
+            )
+
+    if failed == 0:
+        device.last_realtime_at = now
+        device.save(update_fields=["last_realtime_at", "updated_at"])
+
+    if notes:
+        logger.info("PLC %s 实时采集提示：%s", device.code, "；".join(notes))
+
+    return {
+        "ok": failed == 0,
+        "points": len(results),
+        "failed": failed,
+        "written": len(write_back),
+        "lines": list(line_roles.keys()),
+        "error": "" if failed == 0 else f"{failed}/{len(results)} 个点位读取失败",
     }
 
 

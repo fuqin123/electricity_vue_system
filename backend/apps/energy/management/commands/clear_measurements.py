@@ -7,8 +7,8 @@
 
 清理范围：
   · 能源：原始读数、小时差值、日/月/年汇总、采集日志、告警、复核记录
-  · 产量：PLC 原始读数、小时产量、计数参量、标箱产量
-并重置计量点 / PLC 点位的「最近读数」基准，避免清空后第一次差值是旧数据算出来的。
+  · 产量：PLC 原始读数、小时产量、计数参量、标箱产量、10 分钟实时产量
+并重置计量点 / PLC 点位的「最近读数」与实时基准，避免清空后第一次差值是旧数据算出来的。
 
 ⚠ 这是**不可恢复**的操作。执行前请自行备份（本命令不负责备份）。
 """
@@ -29,11 +29,13 @@ from ...models import (
     EnergyRaw,
     EnergyReviewLog,
     EnergyYearly,
+    PlcDevice,
     PlcPoint,
     PlcReading,
     ProductionCaseHourly,
     ProductionCounterHourly,
     ProductionHourly,
+    ProductionRealtime,
 )
 
 
@@ -57,6 +59,7 @@ class Command(BaseCommand):
             ("小时产量", ProductionHourly),
             ("产量计数参量", ProductionCounterHourly),
             ("标箱产量", ProductionCaseHourly),
+            ("10分钟实时产量", ProductionRealtime),
         ]
         counts = [(label, model, model.objects.count()) for label, model in targets]
         total = sum(c for _l, _m, c in counts)
@@ -78,8 +81,10 @@ class Command(BaseCommand):
                 last_value=None, last_at=None, last_ok=False, last_error=""
             )
             PlcPoint.objects.update(
-                last_value=None, last_at=None, last_ok=None, last_error=""
+                last_value=None, last_at=None, last_ok=None, last_error="",
+                realtime_last_value=None, realtime_last_at=None,
             )
+            PlcDevice.objects.update(last_realtime_at=None)
             EnergyGateway.objects.update(last_ok_at=None, last_fail_at=None)
 
         self.stdout.write(self.style.SUCCESS(f"已清空 {total} 条能源/产量数据，并重置采集基准"))

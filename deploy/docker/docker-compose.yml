@@ -137,6 +137,9 @@ services:
         # 产量 PLC 采集（v1.8.0）：与能源一样每小时只采一轮（--if-due），
         # 本小时已成功的设备直接跳过；没有启用的 PLC 设备时直接返回，不影响能源采集
         python manage.py collect_production --if-due || true
+        # 产量实时采集（v1.9.2）：每 10 分钟一轮，独立基准，不影响小时标箱；
+        # 写 production_realtime，并回写 PLC VD200（本小时累计）/ VD204（10分钟差值）
+        python manage.py collect_production_realtime --if-due || true
         # 成本水（v1.8.8）：外部接口每天 11:00 更新昨日数据，这里 11:30 后拉取一次；
         # --if-due 保证当天成功过就不再请求，失败则下一轮自动重试
         python manage.py collect_cost_water --if-due || true
@@ -152,6 +155,7 @@ services:
           sleep $$((next - now))
           python manage.py collect --aggregate --if-due || true
           python manage.py collect_production --if-due || true
+          python manage.py collect_production_realtime --if-due || true
           python manage.py collect_cost_water --if-due || true
           python manage.py check_feishu_alerts || true
         done

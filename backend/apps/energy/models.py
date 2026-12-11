@@ -1295,6 +1295,8 @@ class PlcDevice(models.Model):
     last_ok_at = models.DateTimeField("最近读取成功", null=True, blank=True)
     last_fail_at = models.DateTimeField("最近读取失败", null=True, blank=True)
     last_error = models.CharField("最近错误", max_length=200, blank=True, default="")
+    # v1.9.2：10 分钟实时采集的独立节拍，不参与小时采集的 last_ok/last_error
+    last_realtime_at = models.DateTimeField("最近实时采集", null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1429,6 +1431,11 @@ class PlcPoint(models.Model):
     last_at = models.DateTimeField("最近读数时间", null=True, blank=True)
     last_ok = models.BooleanField("最近读取成功", null=True, blank=True)
     last_error = models.CharField("最近错误", max_length=200, blank=True, default="")
+    # v1.9.2：10 分钟实时采集的独立基准，绝不能与小时采集的 last_value 混用
+    realtime_last_value = models.DecimalField(
+        "实时最近读数", max_digits=18, decimal_places=3, null=True, blank=True
+    )
+    realtime_last_at = models.DateTimeField("实时最近读数时间", null=True, blank=True)
 
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -1637,6 +1644,50 @@ class ProductionCaseHourly(models.Model):
 
     def __str__(self) -> str:
         return f"{self.line_id} {self.stat_date} {self.stat_hour}时={self.standard_cases}标箱"
+
+
+class ProductionRealtime(models.Model):
+    """10 分钟实时产量（v1.9.2）。
+
+    只服务「及时看产能」：每 10 分钟记录一条每线箱数差值，并同步当前小时累计；
+    小时箱数 / 标箱 / 单耗仍由 `production_counter_hourly` /
+    `production_case_hourly` 按原逻辑产出，本表不参与小时统计。
+    """
+
+    line = models.ForeignKey(
+        ProductionLine, on_delete=models.CASCADE, related_name="production_realtime", verbose_name="产线"
+    )
+    stat_time = models.DateTimeField("采集时间")
+    # 差值所属的自然日 / 小时（按上一次实时读数时间归属，跨整点时也不会丢最后一段）
+    stat_date = models.DateField("归属日期")
+    stat_hour = models.PositiveSmallIntegerField("归属小时")
+    cases = models.DecimalField("10分钟箱数差值", max_digits=18, decimal_places=3, default=0)
+    hour_cases = models.DecimalField("当前小时累计箱数", max_digits=18, decimal_places=3, default=0)
+    variety_code = models.PositiveSmallIntegerField("品相编码", null=True, blank=True)
+    variety_name = models.CharField("品相", max_length=64, blank=True, default="")
+    capacity_code = models.PositiveSmallIntegerField("容量编码", null=True, blank=True)
+    in_count_code = models.PositiveSmallIntegerField("入数编码", null=True, blank=True)
+    in_count = models.PositiveSmallIntegerField("实际入数", null=True, blank=True)
+    ml = models.PositiveIntegerField("容量 ml", null=True, blank=True)
+    factor = models.DecimalField("标准入数", max_digits=8, decimal_places=4, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "production_realtime"
+        ordering = ["-stat_time"]
+        verbose_name = "10分钟实时产量"
+        verbose_name_plural = "10分钟实时产量"
+        constraints = [
+            models.UniqueConstraint(fields=("line", "stat_time"), name="uk_production_realtime_line_time"),
+        ]
+        indexes = [
+            models.Index(fields=("line", "stat_date", "stat_hour"), name="prod_realtime_line_hour_idx"),
+            models.Index(fields=("stat_time",), name="prod_realtime_time_idx"),
+        ]
+
+    def __str__(self) -> str:
+        return f"{self.line_id} {self.stat_time:%Y-%m-%d %H:%M} = {self.cases}箱"
 
 
 class CostWaterDaily(models.Model):
