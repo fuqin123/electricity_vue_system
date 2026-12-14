@@ -411,7 +411,7 @@ class EnergyMeter(models.Model):
     unit = models.CharField("单位", max_length=16, default="kWh")
     max_hourly = models.DecimalField(
         "单小时上限", max_digits=18, decimal_places=3, null=True, blank=True,
-        help_text="差值超过它判 spike、不计入合计（换表/断讯补传会产生尖峰）",
+        help_text="差值超过它判 spike、不入库（换表/断讯补传会产生尖峰）；日边界补算的异常上限为 24×本值",
     )
     enabled = models.BooleanField("启用", default=True)
     remark = models.CharField("备注", max_length=200, blank=True, default="")

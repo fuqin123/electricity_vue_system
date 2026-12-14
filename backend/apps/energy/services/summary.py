@@ -187,6 +187,12 @@ def day_boundary_usage(meter: EnergyMeter, day: date_cls) -> Decimal | None:
     ⚠ 只作为**逐小时数据不完整时的兜底**（见 `summarize_days`）：24 小时齐全时
       仍以小时之和为准，保证与大屏、电/汽口径一致。
     ⚠ 差值 < 0 视为换表 / 归零，返回 None —— 负数绝不能进合计，也不能补 0。
+    ⚠ v1.9.3（B-565）：补算差值 > `max_hourly × 24` 时判为**异常读数**，同样返回
+      None。传输不稳的水表偶尔会在采样槽里吐出一条漂移读数；逐小时的差值有
+      尖峰上限挡着，这条兜底却曾经来者不拒 —— 一条乱码读数就能把「一天用水量」
+      抬高几个量级，再经日汇总流进数据中心的水累计用量与变动费用。上限与小时
+      尖峰取同一来源（计量点的 `max_hourly`）：一小时都到不了的量，一天更到不了
+      24 倍。`max_hourly` 未配置的计量点不设此上限（与小时口径一致）。
     """
     start = boundary_reading(meter, B.day_start(day))
     end = boundary_reading(meter, B.day_end(day))
@@ -195,11 +201,21 @@ def day_boundary_usage(meter: EnergyMeter, day: date_cls) -> Decimal | None:
     delta = (end.reading - start.reading).quantize(Q3)
     if delta < 0:
         return None
+    if meter.max_hourly is not None and delta > Decimal(meter.max_hourly) * 24:
+        logger.warning(
+            "水表 %s 在 %s 的日边界补算差值 %s 超过 24×max_hourly（%s），判为异常读数，不补算",
+            meter.code, day, delta, Decimal(meter.max_hourly) * 24,
+        )
+        return None
     return delta
 
 
 def day_boundary_total(meters: list[EnergyMeter], day: date_cls) -> Decimal | None:
-    """一组水表按日边界补算的合计；任一块表缺端点读数则不成立（不返回偏小值）。"""
+    """一组水表按日边界补算的合计；任一块表缺端点读数则不成立（不返回偏小值）。
+
+    异常校验在 `day_boundary_usage` 单表层面完成（负差值 / 超 24×max_hourly），
+    这里任一块表被否决即整体不成立。
+    """
     if not meters:
         return None
     total = Decimal(0)
@@ -274,7 +290,8 @@ def summarize_days(day: date_cls, now: datetime | None = None) -> list[str]:
                     if code == EnergyType.WATER and (sub_total is None or sub_covered < 24):
                         # v1.7.7：水表链路不稳，逐小时差值没凑齐 24 小时时，
                         # 直接用生产日 06:00 → 次日 06:00 的累计读数相减补一天用量。
-                        # 两端读数任一缺失 / 差值回退 → 仍走原来的 partial/missing。
+                        # 两端读数任一缺失 / 差值回退 / 差值超异常上限（B-565）→
+                        # 仍走原来的 partial/missing，绝不把可疑数写进日汇总。
                         alt = day_boundary_usage(m, day)
                         if alt is not None:
                             sub_total = alt

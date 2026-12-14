@@ -245,14 +245,32 @@ class AggregationTests(TestCase):
         self.assertIn("疑似换表", res["note"])
 
     def test_超阈值判尖峰(self):
-        """差值超过 max_hourly → 标 spike，数值保留但不进聚合。"""
+        """差值超过 max_hourly → 标 spike；v1.9.3 起数值一律丢弃（不写库），只留在 note 里备查。"""
         meter = self.make_meter(max_hourly=Decimal("10"))
         self.read(meter, datetime(2026, 9, 22, 13, 59, 0), "100")
         self.read(meter, datetime(2026, 9, 22, 14, 59, 0), "400")
 
         res = compute_hour(meter, DAY, 14)
         self.assertEqual(res["quality"], EnergyHourly.Q_SPIKE)
-        self.assertEqual(res["usage"], Decimal("300.000"))
+        self.assertIsNone(res["usage"])
+        self.assertIn("300.000", res["note"], "异常差值保留在 note 里，便于现场追查")
+        self.assertIn("异常尖峰", res["note"])
+
+    def test_尖峰小时的异常数值不入库(self):
+        """★ B-565 回归 —— spike 小时写进 energy_hourly 的 consumption 必须是 null。
+
+        旧口径「数值保留、只是不进合计」挡住了汇总，却挡不住导出、临时报表和
+        人工查表：表里躺着一个超过小时上限的「用量」，谁看了都会当真。
+        """
+        meter = self.make_meter(max_hourly=Decimal("10"))
+        self.read(meter, datetime(2026, 9, 22, 13, 59, 0), "100")
+        self.read(meter, datetime(2026, 9, 22, 14, 59, 0), "400")
+
+        aggregate_hour(DAY, 14, meters=[meter])
+        row = EnergyHourly.objects.get(meter=meter, stat_date=DAY, stat_hour=14)
+        self.assertEqual(row.quality, EnergyHourly.Q_SPIKE)
+        self.assertIsNone(row.consumption)
+        self.assertIn("300.000", row.note)
 
     def test_容差外不配对_判缺数而不是凑一个数(self):
         """★ B-503 回归测试 —— 这是最危险的一类错，必须锁死。
@@ -4536,6 +4554,8 @@ class WaterDailyFallbackTests(TestCase):
         EnergyRaw.objects.filter(meter=self.meter).delete()
         EnergyHourly.objects.filter(meter=self.meter).delete()
         EnergyDaily.objects.filter(line=self.ws, energy_type=self.meter.energy_type).delete()
+        # 上限用例会临时改 max_hourly，这里先归位，避免用例间互相污染
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=None)
 
     def _reading(self, when, value):
         EnergyRaw.objects.create(
@@ -4605,6 +4625,45 @@ class WaterDailyFallbackTests(TestCase):
         row = self._daily_row()
         self.assertEqual(row.consumption, Decimal("10.000"), "负差值不能进合计")
         self.assertEqual(row.covered_count, 10)
+
+    def test_边界差值超过异常上限时不补算(self):
+        """★ B-565 回归 —— 补算差值 > 24×max_hourly 判异常读数，绝不写进日汇总。
+
+        传输不稳的水表偶尔会在 06:00 边界采样槽里吐出一条漂移读数；逐小时差值
+        有尖峰上限挡着，这条兜底若来者不拒，一条乱码就能把「一天用水量」抬高
+        几个量级，再经日汇总流进数据中心的水累计用量与变动费用。
+        """
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
+        self._hourly(10, "1")
+        self._reading(B.day_start(self.DAY), "1000")
+        self._reading(B.day_end(self.DAY), "13100")  # 差值 12100 > 24×500，判异常
+
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        row = self._daily_row()
+        self.assertEqual(row.consumption, Decimal("10.000"), "异常边界差值不能进日汇总")
+        self.assertEqual(row.covered_count, 10, "补算被否决时覆盖率保持小时表的真实值")
+        self.assertEqual(row.quality, PeriodSummary.Q_PARTIAL)
+
+        # 查询侧（period_rows 读日汇总）拿到的也必须是否决后的诚实值（小时合计），
+        # 而不是那条异常补算值 —— 两条读路径不许分叉
+        key = self.DAY.strftime("%Y-%m-%d")
+        prow = S.period_rows(
+            PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_WORKSHOP, None,
+            [key], now=B.day_end(self.DAY) + timedelta(days=1),
+        )[key]
+        self.assertEqual(prow.water_t, Decimal("10.000"))
+
+    def test_边界差值在上限内时照常补算(self):
+        """上限只拦异常：贴近 24×max_hourly 但没超的合法日用量照常补算。"""
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
+        self._hourly(10, "1")
+        self._reading(B.day_start(self.DAY), "1000")
+        self._reading(B.day_end(self.DAY), "11999")  # 差值 10999 < 12000
+
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        row = self._daily_row()
+        self.assertEqual(row.consumption, Decimal("10999.000"))
+        self.assertEqual(row.covered_count, 24)
 
     def test_大屏昨日用水也走同一补算口径(self):
         """`_utility_metric` 的昨日合计是另一条直接读小时表的路径，必须同口径。"""

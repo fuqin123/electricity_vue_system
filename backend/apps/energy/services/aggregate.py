@@ -31,7 +31,7 @@
 | :--- | :--- | :--- |
 | 缺读数 | usage = null，quality = missing | **绝不补 0**：补 0 在图上就是「产量暴跌」 |
 | 差值 < 0 | usage = null，quality = reset | 换表 / 表归零会算出负数，任何负数都不能进聚合 |
-| 差值 > max_hourly | 保留数值，quality = spike，**不计入聚合** | 断讯后补传、换表瞬间会出现尖峰 |
+| 差值 > max_hourly | **usage = null**，quality = spike（差值只留在 note 里备查） | 断讯后补传、换表瞬间会出现尖峰；v1.9.3 起异常数值**不写库**——留在表里总有人（导出、新报表、人工看表）把它当成真用量 |
 | 端点离整点 > 容差 | **判缺数（usage = null）** | 采集中断过，这个「小时」实际跨了更长时间 |
 | 只有 quality = ok | 才允许进入产线 / 车间合计 | 口径干净 |
 """
@@ -161,11 +161,15 @@ def compute_hour(meter: EnergyMeter, day: date_cls, hour: int) -> dict:
         }
 
     if meter.max_hourly is not None and delta > Decimal(meter.max_hourly):
+        # v1.9.3：异常尖峰的差值不再写进 consumption（B-565）。
+        # 旧口径「保留数值、只是不进合计」挡住了所有汇总路径，却挡不住
+        # 导出、临时报表和人工查表 —— 表里躺着一个超过小时上限的「用量」，
+        # 谁看了都会当真。数值本身挪进 note 备查，字段保持 null（与 reset 同款）。
         return {
             **base,
-            "usage": delta,
+            "usage": None,
             "quality": EnergyHourly.Q_SPIKE,
-            "note": f"差值 {delta} 超过上限 {meter.max_hourly}，判为异常尖峰，不计入合计",
+            "note": f"差值 {delta} 超过上限 {meter.max_hourly}，判为异常尖峰，已丢弃不入库",
         }
 
     # 区间长度必须接近 1 小时：端点各自允许 ±20 分钟偏差，
