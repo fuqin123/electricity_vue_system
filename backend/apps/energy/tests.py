@@ -1381,6 +1381,22 @@ class DashboardCumulativeTests(TestCase):
         self.assertIsNone(d["totals"]["output"])
         self.assertIn("产量数据源未接入", " ".join(d["cost"]["blockers"]))
 
+    def test_电累计单耗按箱而不是千箱(self):
+        """★ B-566 回归 —— 100 kWh ÷ 1000 标箱 = 0.1 kWh/箱。
+
+        旧口径给的是 kWh/千箱（100），与计量页单耗（kWh/箱）差一千倍，
+        同一页水/汽单耗又都是 kg/箱，现场核对时数字对不上。
+        """
+        elec = self.meter("E-A1-01", EnergyType.ELECTRIC)
+        self.usage(elec, 8, "100")
+        ProductionCaseHourly.objects.create(
+            line=self.line, stat_date=self.DAY, stat_hour=8, standard_cases=Decimal("1000")
+        )
+
+        d = ranges.dashboard_range(datetime(2026, 9, 24, 8), datetime(2026, 9, 24, 8), now=self.NOW)
+        self.assertEqual(d["productionUnit"], "标箱")
+        self.assertEqual(d["energies"]["electric"]["unitCumulative"], [0.1])
+
     def test_单价未标定不产出偏小费用(self):
         """库里一个参数都没有 → 费用必须是 None，而不是「按 0 价算出来的 0 元」。"""
         m = self.meter("E-A1-01", EnergyType.ELECTRIC)

@@ -1739,9 +1739,14 @@ def dashboard_range(
     prod_real = any(v is not None for v in out_vals)
     cum_out, _out_covers = _cumulative(out_vals) if prod_real else ([None] * len(labels), [0] * len(labels))
 
-    def block(values: list[float | None], unit: str, unit_cum: list[float | None] | None = None) -> dict:
+    def block(
+        values: list[float | None],
+        unit: str,
+        unit_cum: list[float | None] | None = None,
+        unit_scale: float = 1000.0,
+    ) -> dict:
         cum, covers = _cumulative(values)
-        unit_vals = unit_cum if unit_cum is not None else _unit_series(cum, cum_out, 1000.0)
+        unit_vals = unit_cum if unit_cum is not None else _unit_series(cum, cum_out, unit_scale)
         return {
             "unit": unit,
             "values": values,
@@ -1758,8 +1763,12 @@ def dashboard_range(
         water_unit_cum = _cumulative_kg(water_vals, water_cost_vals, out_vals, "water")
 
     energies = {
-        "electric": block(kwh_vals, "kWh"),
+        # v1.9.3（B-566）：电单耗改按 **kWh/箱**（scale=1），与计量页 `_unit_consumption`
+        # 同口径 —— 旧口径 kWh/千箱 是 v1.4.0 的遗留，同一页水/汽单耗都是 kg/箱，
+        # 唯独电差一千倍，现场核对时对不上。
+        "electric": block(kwh_vals, "kWh", unit_scale=1.0),
         "water": block(water_vals, "t", water_unit_cum),
+        # 汽走默认 scale=1000：t × 1000 ÷ 箱，数值即 kg/箱
         "steam": block(steam_vals, "t"),
     }
 

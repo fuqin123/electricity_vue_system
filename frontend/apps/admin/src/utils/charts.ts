@@ -366,7 +366,7 @@ export interface EnergyCumulativeInput {
   usageUnit: string;
   output: (number | null)[];
   unitUse: (number | null)[];
-  /** 单耗轴标题，如 'kWh/千箱' 或 't/千瓶' */
+  /** 单耗轴标题，如 'kWh/箱' 或 'kg/箱' */
   unitUseLabel: string;
   /** 产量单位（v1.8.4：标箱优先，历史数据退回瓶） */
   outputUnit?: string;
