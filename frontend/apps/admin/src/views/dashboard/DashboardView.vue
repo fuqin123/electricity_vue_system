@@ -37,7 +37,6 @@ import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
 import AlarmLevelTag from '@/components/AlarmLevelTag.vue';
 import { costPerCaseOption, energyCumulativeOption, unitKwhCompareOption } from '@/utils/charts';
-import { notImplemented } from '@/utils/pending';
 
 /* ── 时间区间（按日）──────────────────────────────────────
  * v1.8.4：数据中心不再提供小时粒度。变动费用与累计用量都按**生产日**出数，
@@ -264,6 +263,43 @@ const costNote = computed(() => {
   if (d.cost.available) return '按日实际值 vs 每月标准变动费用';
   return d.cost.blockers.join(' · ') || '算料未齐，暂时算不出';
 });
+
+/**
+ * 导出当前看板为 CSV（v1.10.0）：与查询同参数，后端同一套口径生成；
+ * 手动 fetch + blob 下载（要带 Authorization 头，不能直接 window.open）。
+ */
+const exporting = ref(false);
+async function exportCsv() {
+  if (!range.value?.[0] || !range.value?.[1]) {
+    ElMessage.warning('请选择起止时间');
+    return;
+  }
+  exporting.value = true;
+  try {
+    const token = localStorage.getItem('eep_token') ?? '';
+    const qs = new URLSearchParams({
+      from: range.value[0],
+      to: range.value[1],
+      granularity: granularity.value
+    });
+    const res = await fetch(`/api/admin/export/dashboard.csv?${qs}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error(`导出失败：HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `数据中心_${range.value[0].replace(/[: ]/g, '')}_${range.value[1].replace(/[: ]/g, '')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success('已导出 CSV（UTF-8 BOM，Excel 可直接打开）');
+  } catch (e) {
+    ElMessage.error((e as Error).message || '导出失败');
+  } finally {
+    exporting.value = false;
+  }
+}
 </script>
 
 <template>
@@ -271,7 +307,7 @@ const costNote = computed(() => {
     <PageHeader>
       <template #actions>
         <el-button :loading="loading" @click="load"><el-icon><Refresh /></el-icon>&nbsp;刷新</el-button>
-        <el-button type="primary" plain @click="notImplemented('导出看板快照')">
+        <el-button type="primary" plain :loading="exporting" @click="exportCsv">
           <el-icon><Download /></el-icon>&nbsp;导出
         </el-button>
       </template>

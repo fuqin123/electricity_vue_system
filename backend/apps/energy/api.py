@@ -44,8 +44,10 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import logging
+from io import StringIO
 from datetime import date as date_cls
 from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
@@ -54,7 +56,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.db.models import Count, Max, Prefetch, Sum
-from django.http import HttpRequest, JsonResponse
+from django.http import HttpResponse, HttpRequest, JsonResponse
 from django.utils.dateparse import parse_date
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST, require_http_methods
@@ -3447,3 +3449,62 @@ def admin_video_config(request: HttpRequest) -> JsonResponse:
 def energy_video_config(request: HttpRequest) -> JsonResponse:
     """大屏启动时读取的视频配置（不含 RTSP 账号信息）。"""
     return json_ok(_video_config_json(VideoGatewayConfig.get_solo(), include_rtsp=False))
+
+@require_GET
+def admin_export_dashboard(request: HttpRequest) -> HttpResponse:
+    """数据中心 CSV 导出（v1.10.0）—— 与 /api/energy/dashboard 同参数、同口径。
+
+    财务对账用：每个期间一行，含电 / 水 / 汽的期间用量与累计、产量、
+    变动费用与单箱费用；空值输出空字符串（绝不补 0，与图表口径一致）。
+    放在 /api/admin/ 前缀下是为了吃到中间件的登录鉴权（viewer 也允许读）。
+    UTF-8 带 BOM 输出，Excel 直接双击打开不乱码。
+    """
+    now = datetime.now()
+    try:
+        start_at, end_at = ranges.parse_hours(
+            request, default_start=B.day_start(B.production_day(now))
+        )
+    except ValueError as exc:
+        return json_err(str(exc))
+    granularity = request.GET.get("granularity", "day")
+    if granularity not in ("hour", "day", "month", "year"):
+        return json_err(f"granularity 取值必须是 hour / day / month / year，收到 {granularity}")
+    line_code = request.GET.get("line")
+
+    data = ranges.dashboard_range(
+        start_at, end_at,
+        granularity=granularity, line_code=line_code.upper() if line_code else None, now=now,
+    )
+    energies = data["energies"]
+    cost = data["cost"]
+    out_unit = data.get("productionUnit") or "标箱"
+
+    buf = StringIO()
+    writer = csv.writer(buf)
+    writer.writerow([
+        "期间", "电量(kWh)", "累计电量(kWh)",
+        "用水(t)", "累计用水(t)", "用汽(t)", "累计用汽(t)",
+        f"产量({out_unit})", "变动费用(元)", "单箱变动费用(元/箱)",
+    ])
+    for idx, label in enumerate(data["labels"]):
+        def cell(seq: list | None) -> str:
+            if not seq or idx >= len(seq) or seq[idx] is None:
+                return ""
+            return seq[idx]
+        writer.writerow([
+            label,
+            cell(energies.get("electric", {}).get("values")),
+            cell(energies.get("electric", {}).get("cumulative")),
+            cell(energies.get("water", {}).get("values")),
+            cell(energies.get("water", {}).get("cumulative")),
+            cell(energies.get("steam", {}).get("values")),
+            cell(energies.get("steam", {}).get("cumulative")),
+            cell(data.get("outputCumulative")),
+            cell(cost.get("values")),
+            cell(cost.get("perCase")),
+        ])
+
+    response = HttpResponse(buf.getvalue().encode("utf-8-sig"), content_type="text/csv; charset=utf-8")
+    fname = f"dashboard_{start_at:%Y%m%d%H}_{end_at:%Y%m%d%H}_{granularity}.csv"
+    response["Content-Disposition"] = f"attachment; filename=\"{fname}\""
+    return response

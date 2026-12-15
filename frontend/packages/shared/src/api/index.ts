@@ -83,6 +83,8 @@ import type {
 
 /** 登录令牌在 localStorage 的键名 */
 export const TOKEN_KEY = 'eep_token';
+/** 后台用户信息（含角色）的 localStorage 键；登录写入，401 时随 token 一起清理 */
+export const USER_KEY = 'eep_user';
 
 /** 后端接口基地址：留空表示与前端同源（由 Nginx / IIS 反代到 Django） */
 export const API_BASE = '';
@@ -172,6 +174,19 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
     const res = await fetch(fullUrl, { ...init, headers });
 
     if (!res.ok) {
+      // 401 = 未登录 / 令牌过期：清掉本地会话回登录页（登录接口本身的
+      // 401 是「密码错误」，不能清——否则错误提示还没显示会话就被清了）
+      if (
+        res.status === 401 &&
+        typeof localStorage !== 'undefined' &&
+        !fullUrl.includes('/api/auth/login')
+      ) {
+        localStorage.removeItem(TOKEN_KEY);
+        localStorage.removeItem(USER_KEY);
+        if (typeof window !== 'undefined' && !window.location.hash.includes('/login')) {
+          window.location.href = '/login';
+        }
+      }
       // 后端出错时会带 {"detail": "..."} —— 把这句原样抛给界面，
       // 否则现场只看到「HTTP 409」，不知道到底是「编号重复」还是别的
       let detail = `HTTP ${res.status}`;
@@ -1720,13 +1735,20 @@ export interface LoginPayload {
 
 export interface LoginResult {
   token: string;
-  user: { username: string; nickname: string; roleName: string; avatarText: string };
+  user: {
+    username: string;
+    nickname: string;
+    roleName: string;
+    avatarText: string;
+    /** 角色编码：super_admin / energy_admin 可写，viewer 只读（v1.10.0） */
+    role?: string;
+  };
 }
 
 /**
- * 登录
- * ⚠ 正式环境必须走统一身份认证（SSO），不允许独立账号体系。
- *   此处演示校验仅用于前端框架联调，任何非空密码均视为通过。
+ * 登录（v1.10.0 起为真实账号体系：POST /api/auth/login，后端签发 Bearer 令牌）。
+ * 正式环境的远期目标是统一身份认证（SSO），届时把本函数换成 IdP 跳转即可，
+ * 响应形状保持不变。
  */
 export async function login(payload: LoginPayload): Promise<LoginResult> {
   if (!useApi('auth')) {
@@ -1739,7 +1761,8 @@ export async function login(payload: LoginPayload): Promise<LoginResult> {
           username: payload.username,
           nickname: payload.username === 'admin' ? '超级管理员' : payload.username,
           roleName: payload.username === 'admin' ? '超级管理员' : '能源管理员',
-          avatarText: (payload.username[0] ?? 'U').toUpperCase()
+          avatarText: (payload.username[0] ?? 'U').toUpperCase(),
+          role: payload.username === 'admin' ? 'super_admin' : 'energy_admin'
         }
       },
       420

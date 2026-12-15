@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
 import { TOKEN_KEY } from '@eep/shared';
+import { canAccess, USER_KEY } from '@eep/shared';
+import { ElMessage } from 'element-plus';
 import AdminLayout from '@/layout/AdminLayout.vue';
 
 /**
@@ -260,11 +262,27 @@ const router = createRouter({
   scrollBehavior: () => ({ top: 0 })
 });
 
-/** 登录态守卫：本期仅校验本地 token，后续替换为后端权限校验 */
+/**
+ * 登录态守卫（v1.10.0）：本地 token + 菜单角色兜底校验。
+ * ⚠ 真正的权限执行在后端中间件（/api/admin/* 令牌校验 + viewer 写 403），
+ *   这里拦的是「直接敲受限 URL」的体验层；角色从 localStorage 的用户信息里取，
+ *   登录时写入（401 时由 shared/api 统一清理并回登录页）。
+ */
 router.beforeEach((to) => {
-  const token = localStorage.getItem(TOKEN_KEY);
   if (to.meta?.public) return true;
+  const token = localStorage.getItem(TOKEN_KEY);
   if (!token) return { name: 'login', query: { redirect: to.fullPath } };
+  let role: string | undefined;
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    role = raw ? (JSON.parse(raw) as { role?: string }).role : undefined;
+  } catch {
+    role = undefined;
+  }
+  if (!canAccess(to.path, role)) {
+    ElMessage.warning('当前账号无权访问该页面');
+    return { path: '/dashboard' };
+  }
   return true;
 });
 

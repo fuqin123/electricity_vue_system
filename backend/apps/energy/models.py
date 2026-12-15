@@ -1133,6 +1133,7 @@ class EnergyAlarm(models.Model):
     CAT_COLLECT_STALE = "collect_stale"
     CAT_COVERAGE = "coverage_low"
     CAT_HOUR_DEVIATION = "hour_deviation"
+    CAT_CONSISTENCY = "summary_consistency"
     CATEGORY_CHOICES = (
         (CAT_METER_UNCONNECTED, "计量点未接入"),
         (CAT_METER_FAIL, "计量点采集失败"),
@@ -1141,6 +1142,7 @@ class EnergyAlarm(models.Model):
         (CAT_COLLECT_STALE, "采集停摆"),
         (CAT_COVERAGE, "周期覆盖率不足"),
         (CAT_HOUR_DEVIATION, "异常时段待复核"),
+        (CAT_CONSISTENCY, "汇总对账不一致"),
     )
 
     code = models.CharField("告警标识", max_length=120, db_index=True, help_text="稳定标识，用于去重与自动恢复")
@@ -1943,3 +1945,71 @@ class InCountCode(models.Model):
 
     def __str__(self) -> str:
         return f"{self.code}：{self.in_count}"
+
+
+class AdminUser(models.Model):
+    """后台登录账号（v1.10.0）。
+
+    ⚠ 与 `EnergyUser`（通知联系人）是两回事：那张表明确「不是登录账号」，
+      只维护「谁负责哪条产线」用于飞书 @。本表才是 `/api/admin/*` 的认证主体。
+
+    角色（role）决定两件事，都只有三档，不做更细的权限矩阵：
+      · 前端侧边栏能看到哪些菜单（见 admin 前端 router/menu.ts 的 roles）；
+      · 后端 `/api/admin/*` 能否执行写操作（POST/PUT/PATCH/DELETE）——
+        viewer 一律 403，防止误改采集相关配置（见 auth_middleware）。
+    """
+
+    ROLE_SUPER_ADMIN = "super_admin"
+    ROLE_ENERGY_ADMIN = "energy_admin"
+    ROLE_VIEWER = "viewer"
+    ROLE_CHOICES = [
+        (ROLE_SUPER_ADMIN, "超级管理员"),
+        (ROLE_ENERGY_ADMIN, "能源管理员"),
+        (ROLE_VIEWER, "查看"),
+    ]
+    #: 允许写操作的角色；viewer 只能看
+    WRITABLE_ROLES = (ROLE_SUPER_ADMIN, ROLE_ENERGY_ADMIN)
+
+    STATUS_ENABLED = "enabled"
+    STATUS_DISABLED = "disabled"
+    STATUS_CHOICES = [(STATUS_ENABLED, "启用"), (STATUS_DISABLED, "停用")]
+
+    username = models.CharField("用户名", max_length=64, unique=True)
+    nickname = models.CharField("姓名", max_length=64, blank=True, default="")
+    password_hash = models.CharField("密码哈希", max_length=128)
+    role = models.CharField("角色", max_length=16, choices=ROLE_CHOICES, default=ROLE_VIEWER)
+    status = models.CharField("状态", max_length=16, choices=STATUS_CHOICES, default=STATUS_ENABLED)
+    last_login_at = models.DateTimeField("最近登录", null=True, blank=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+
+    class Meta:
+        db_table = "admin_user"
+        verbose_name = "后台账号"
+        verbose_name_plural = "后台账号"
+
+    def __str__(self) -> str:
+        return f"{self.username}（{self.get_role_display()}）"
+
+    @property
+    def writable(self) -> bool:
+        return self.role in self.WRITABLE_ROLES
+
+
+class AdminToken(models.Model):
+    """登录令牌（v1.10.0）。
+
+    只存 token 的 SHA-256，不存明文 —— 表被拖走也换不回有效令牌。
+    有效期见 `eep.settings.EEP_AUTH_TOKEN_TTL_HOURS`（默认 7 天）；
+    登录时顺手清掉本人已过期的旧令牌。
+    """
+
+    user = models.ForeignKey(AdminUser, on_delete=models.CASCADE, related_name="tokens")
+    token_hash = models.CharField("令牌哈希（SHA-256）", max_length=64, unique=True)
+    created_at = models.DateTimeField("创建时间", auto_now_add=True)
+    expires_at = models.DateTimeField("过期时间")
+
+    class Meta:
+        db_table = "admin_token"
+        verbose_name = "后台登录令牌"
+        verbose_name_plural = "后台登录令牌"

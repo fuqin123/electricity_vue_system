@@ -1,0 +1,100 @@
+# 能源产效管理系统 CI（v1.10.0）
+#
+# 三个作业：
+#   backend-tests —— Django 测试套件（MySQL 8 service，迁移含 MySQL 专有语法，
+#                    不能用 SQLite 跑，见 apps/energy/migrations/0006）
+#   frontend-typecheck —— pnpm install + typecheck（与本地口径一致，串行）
+#   version-consistency —— 版本号单一来源检查：package.json ×4 与
+#                    docker-compose 的 EEP_VERSION 默认值必须一致（v1.5.3 约定）
+#
+# 文档同步（docs/02 的迭代记录）靠人工纪律，CI 不强校验。
+
+name: CI
+
+on:
+  push:
+    branches: [main, feature/**]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci_pw
+        ports:
+          - 33061:3306
+        options: >-
+          --health-cmd="mysqladmin ping -proot -pci_pw"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      EEP_DB_HOST: 127.0.0.1
+      EEP_DB_PORT: "33061"
+      EEP_DB_USER: root
+      EEP_DB_PASSWORD: ci_pw
+      EEP_DB_NAME: eep_energy
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: 安装依赖
+        working-directory: backend
+        run: pip install -r requirements.txt
+      - name: 跑测试套件
+        working-directory: backend
+        run: python manage.py test apps.energy -v 1
+
+  frontend-typecheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: 安装依赖
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: 类型检查
+        working-directory: frontend
+        run: pnpm typecheck
+
+  version-consistency:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 检查版本号单一来源
+        run: |
+          set -e
+          # package.json ×4 必须是同一个版本号（v1.5.3 约定）
+          versions=$(grep -h '"version"' \
+            frontend/package.json \
+            frontend/apps/admin/package.json \
+            frontend/apps/screen/package.json \
+            frontend/packages/shared/package.json \
+            | sed 's/.*"version": "\([^"]*\)".*/\1/' | sort -u)
+          count=$(echo "$versions" | wc -l)
+          if [ "$count" -ne 1 ]; then
+            echo "::error::package.json 版本号不一致：$versions"
+            exit 1
+          fi
+          ver=$(echo "$versions" | head -1)
+          # compose 的 EEP_VERSION 默认值必须与之同步
+          compose_ver=$(grep -o 'EEP_VERSION:-[^}]*' deploy/docker/docker-compose.yml \
+            | head -1 | sed 's/EEP_VERSION:-//')
+          if [ "$ver" != "$compose_ver" ]; then
+            echo "::error::docker-compose EEP_VERSION 默认值（$compose_ver）与 package.json（$ver）不同步"
+            exit 1
+          fi
+          echo "版本一致：$ver"

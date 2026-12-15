@@ -30,9 +30,10 @@ from __future__ import annotations
 import logging
 from datetime import date as date_cls
 from datetime import datetime, time, timedelta
+from decimal import Decimal
 
 from django.db import transaction
-from django.db.models import Count, Max
+from django.db.models import Count, Max, Sum
 
 from eep import conf
 
@@ -45,6 +46,8 @@ from ..models import (
     EnergyMeter,
     EnergyRaw,
     EnergyReviewLog,
+    EnergyType,
+    ProductionLine,
 )
 from . import business_day as B
 from . import data_quality as DQ
@@ -407,6 +410,90 @@ def _rule_hour_deviation(col: _Collector, now: datetime) -> None:
 
 
 #: 类别 → 规则实现。evaluate(categories=...) 按这个表挑几条跑。
+
+def _rule_consistency(col: _Collector, now: datetime) -> None:
+    """日汇总对账（v1.10.0）：rollup 没跑 / 跑挂时，日行缺失或电汽数值偏离小时合计。
+
+    为什么要单独一条：覆盖率告警只看「covered/expected」，拦不住
+    「rollup 容器停了三天、日行一直停在旧值」这类结算侧故障 —— 小时数据
+    好好的，日 / 月报表却是错的，现场最先在数据中心发现，那时已经错了几天。
+
+    只查**已完整结算**的生产日（D−2、D−3；D−1 有 06:30 前的宽限，归覆盖率管），
+    且只对「小时表里有可信数据」的组合检查：
+      · 日行缺失 / consumption 为空 → 报「日汇总缺失」；
+      · 电 / 汽：|日行 − 小时合计| > max(1, 1%) → 报「数值偏离」；
+      · 水：数值不比（v1.7.7 日边界补算的补算值本来就不等于小时之和，
+        比了只会天天误报），只查缺失。
+    """
+    days = [B.production_day(now) - timedelta(days=i) for i in (2, 3)]
+    water_type_id = (
+        EnergyType.objects.filter(type_code=EnergyType.WATER).values_list("id", flat=True).first()
+    )
+    daily_rows = {
+        (r["line_id"], r["energy_type_id"], r["stat_date"]): r
+        for r in EnergyDaily.objects.filter(stat_date__in=days).values(
+            "id", "line_id", "energy_type_id", "stat_date", "consumption"
+        )
+    }
+    hourly = (
+        EnergyHourly.objects.filter(
+            stat_date__in={d + timedelta(days=1) for d in days} | set(days),
+            quality__in=EnergyHourly.SUMMABLE,
+            consumption__isnull=False,
+        )
+        .values("stat_date", "stat_hour", "line_id", "energy_type_id")
+        .annotate(total=Sum("consumption"))
+    )
+    sums: dict[tuple, Decimal] = {}
+    for r in hourly:
+        pday = B.day_of_hour(r["stat_date"], r["stat_hour"])
+        if pday not in days:
+            continue
+        key = (r["line_id"], r["energy_type_id"], pday)
+        sums[key] = sums.get(key, Decimal(0)) + (r["total"] or Decimal(0))
+
+    type_names = dict(EnergyType.objects.values_list("id", "type_name"))
+    line_names = dict(ProductionLine.objects.values_list("id", "line_name"))
+
+    def name_of(line_id, etype_id) -> str:
+        return f"{line_names.get(line_id, '未知节点')} · {type_names.get(etype_id, '能源')}"
+
+    checked = set(daily_rows) | {k for k in sums}
+    for key in sorted(checked, key=lambda k: (str(k[2]), str(k[0]), str(k[1]))):
+        line_id, etype_id, day = key
+        drow = daily_rows.get(key)
+        hsum = sums.get(key)
+        if hsum is None or hsum <= 0:
+            continue  # 小时表没数据：那是覆盖率 / 采集告警的辖区
+        if drow is None or drow["consumption"] is None:
+            col.add(
+                EnergyAlarm.CAT_CONSISTENCY,
+                f"CONSISTENCY:{day:%Y-%m-%d}:{line_id or 'ALL'}:{etype_id}",
+                level=EnergyAlarm.LEVEL_MAJOR,
+                source=name_of(line_id, etype_id),
+                content=f"{day} 的日汇总缺失，但小时表有 {hsum} 的可信合计 —— rollup 可能没有结算这一天",
+                value="缺失",
+                threshold=str(hsum),
+                line_id=line_id,
+            )
+            continue
+        if water_type_id is not None and etype_id == water_type_id:
+            continue
+        daily_v = Decimal(drow["consumption"])
+        gap = abs(daily_v - hsum)
+        if gap > max(Decimal("1"), hsum * Decimal("0.01")):
+            col.add(
+                EnergyAlarm.CAT_CONSISTENCY,
+                f"CONSISTENCY:{day:%Y-%m-%d}:{line_id or 'ALL'}:{etype_id}",
+                level=EnergyAlarm.LEVEL_MINOR,
+                source=name_of(line_id, etype_id),
+                content=f"{day} 日汇总 {daily_v} 与小时合计 {hsum} 偏离 {gap}（>1%）",
+                value=str(daily_v),
+                threshold=str(hsum),
+                line_id=line_id,
+            )
+
+
 _RULES = {
     EnergyAlarm.CAT_METER_UNCONNECTED: lambda col, now, ctx: _rule_unconnected(col, ctx["meters"], ctx["first_ok"]),
     EnergyAlarm.CAT_METER_FAIL: lambda col, now, ctx: _rule_collect_fail(col, ctx["meters"]),
@@ -415,6 +502,7 @@ _RULES = {
     EnergyAlarm.CAT_COLLECT_STALE: lambda col, now, ctx: _rule_stale(col, now),
     EnergyAlarm.CAT_COVERAGE: lambda col, now, ctx: _rule_coverage(col, now),
     EnergyAlarm.CAT_HOUR_DEVIATION: lambda col, now, ctx: _rule_hour_deviation(col, now),
+    EnergyAlarm.CAT_CONSISTENCY: lambda col, now, ctx: _rule_consistency(col, now),
 }
 
 

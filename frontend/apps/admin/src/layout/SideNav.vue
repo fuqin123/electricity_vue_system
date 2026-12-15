@@ -6,17 +6,22 @@
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { menuTree } from '@/router/menu';
+import { visibleMenuTree } from '@/router/menu';
 import { resolveIcon } from '@/utils/icons';
+import { useAuthStore } from '@/stores/auth';
 
 const route = useRoute();
 const app = useAppStore();
+const auth = useAuthStore();
+
+/** v1.10.0：按登录角色过滤后的菜单（前端只管少展示，权限在后端中间件） */
+const menus = computed(() => visibleMenuTree(auth.role));
 
 const activePath = computed(() => route.path);
 
 /** 展开当前分组，避免刷新子路由时父级折叠 */
 const defaultOpeneds = computed(() =>
-  menuTree.filter((m) => m.children?.some((c) => c.path === route.path)).map((m) => m.path)
+  menus.value.filter((m) => m.children?.some((c) => c.path === route.path)).map((m) => m.path)
 );
 </script>
 
@@ -31,7 +36,7 @@ const defaultOpeneds = computed(() =>
       unique-opened
       router
     >
-      <template v-for="node in menuTree" :key="node.path">
+      <template v-for="node in menus" :key="node.path">
         <!-- 目录节点 -->
         <el-sub-menu v-if="node.children?.length" :index="node.path">
           <template #title>

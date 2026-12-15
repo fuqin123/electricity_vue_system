@@ -34,7 +34,16 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",  # 必须在 CommonMiddleware 之前
     "django.middleware.common.CommonMiddleware",
+    # 后台接口鉴权（v1.10.0）：/api/admin/* 必须带有效令牌，viewer 只读
+    "apps.energy.auth.AdminAuthMiddleware",
 ]
+
+import sys as _sys
+
+# 单元测试进程默认关掉后台鉴权：全套件几百个用例直连 /api/admin/*，
+# 不可能逐个塞令牌；鉴权行为由 AdminAuthTests（显式 override 开启）专门覆盖。
+# 生产 / 联调进程（runserver / gunicorn）不受影响。
+EEP_AUTH_ENABLED = "test" not in _sys.argv[1:]
 
 ROOT_URLCONF = "eep.urls"
 WSGI_APPLICATION = "eep.wsgi.application"

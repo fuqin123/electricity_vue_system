@@ -45,6 +45,8 @@ _ADMIN_ROUTES = [
     ("quality", api.admin_quality, "admin-quality"),
     ("collect-logs", api.admin_collect_logs, "admin-collect-logs"),
     ("readings", api.admin_readings, "admin-readings"),
+    # 数据中心 CSV 导出（v1.10.0）：与 /api/energy/dashboard 同参数同口径
+    ("export/dashboard.csv", api.admin_export_dashboard, "admin-export-dashboard"),
     ("alarms", api.admin_alarms, "admin-alarms"),
     ("alarms/<int:pk>/ack", api.admin_alarm_ack, "admin-alarm-ack"),
     ("params", api.admin_params, "admin-params"),

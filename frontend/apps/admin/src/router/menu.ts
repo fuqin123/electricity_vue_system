@@ -3,8 +3,13 @@
  *
  * 约定：
  *  1. 与 router/index.ts 中的 path 一一对应，改菜单必须同步改路由。
- *  2. roles 为空表示所有已登录用户可见；本期框架阶段角色权限为占位，
- *     后续接入 SSO + 后端菜单接口后，本文件降级为兜底数据。
+ *  2. roles 为空表示所有已登录用户可见；非空则仅列出的角色可见（v1.10.0 起
+ *     由后端登录态的真实角色驱动，`visibleMenuTree` 负责过滤）。
+ *     ⚠ 前端隐藏只是「少展示」，真正的权限在后端中间件（/api/admin/* 的
+ *       令牌校验 + viewer 写操作 403）；这里配置的是同一套角色编码。
+ *
+ * 角色编码（与后端 AdminUser.ROLE_CHOICES 一致）：
+ *   super_admin 超级管理员 / energy_admin 能源管理员 / viewer 查看（只读）
  */
 
 export interface MenuNode {
@@ -27,6 +32,8 @@ export const menuTree: MenuNode[] = [
     path: '/production',
     title: '生产管理',
     icon: 'Grid',
+    // 产线主数据 / 编码映射属于采集配置，查看角色不可见
+    roles: ['super_admin', 'energy_admin'],
     children: [
       { path: '/production/line', title: '产线主数据', icon: 'List' },
       { path: '/production/product', title: '班次与产品', icon: 'Box' },
@@ -49,6 +56,7 @@ export const menuTree: MenuNode[] = [
     path: '/energy-config',
     title: '能源配置管理',
     icon: 'SetUp',
+    roles: ['super_admin', 'energy_admin'],
     children: [
       { path: '/energy-config/standard-unit', title: '标准单耗配置', icon: 'DataLine' },
       { path: '/energy-config/price', title: '能源单价', icon: 'Tickets' },
@@ -63,7 +71,8 @@ export const menuTree: MenuNode[] = [
     children: [
       { path: '/alarm/realtime', title: '实时告警', icon: 'Warning' },
       { path: '/alarm/history', title: '历史告警', icon: 'Clock' },
-      { path: '/alarm/rule', title: '告警规则', icon: 'SetUp' }
+      // 告警规则是采集相关配置，查看角色不可见
+      { path: '/alarm/rule', title: '告警规则', icon: 'SetUp', roles: ['super_admin', 'energy_admin'] }
     ]
   },
   {
@@ -71,9 +80,11 @@ export const menuTree: MenuNode[] = [
     title: '设备与采集',
     icon: 'Cpu',
     children: [
-      { path: '/device/meter', title: '计量点位', icon: 'DataAnalysis' },
-      { path: '/device/gateway', title: '采集网关', icon: 'Connection' },
-      { path: '/device/plc', title: 'PLC 设备', icon: 'Cpu' },
+      // 计量点位 / 采集网关 / PLC 设备是采集配置，查看角色不可见；
+      // 三个读数 / 质量查询页是只读，所有登录角色可见
+      { path: '/device/meter', title: '计量点位', icon: 'DataAnalysis', roles: ['super_admin', 'energy_admin'] },
+      { path: '/device/gateway', title: '采集网关', icon: 'Connection', roles: ['super_admin', 'energy_admin'] },
+      { path: '/device/plc', title: 'PLC 设备', icon: 'Cpu', roles: ['super_admin', 'energy_admin'] },
       { path: '/device/readings', title: '仪表读数查询', icon: 'Histogram' },
       { path: '/device/plc-readings', title: 'PLC 历史读数', icon: 'Histogram' },
       { path: '/device/quality', title: '数据质量', icon: 'CircleCheck' }
@@ -86,8 +97,9 @@ export const menuTree: MenuNode[] = [
     icon: 'Tickets',
     children: [
       { path: '/log/collect', title: '数据采集日志', icon: 'Refresh' },
-      { path: '/log/operation', title: '操作审计日志', icon: 'Operation' },
-      { path: '/log/login', title: '登录日志', icon: 'Key' }
+      // 审计类日志仅管理员可见
+      { path: '/log/operation', title: '操作审计日志', icon: 'Operation', roles: ['super_admin', 'energy_admin'] },
+      { path: '/log/login', title: '登录日志', icon: 'Key', roles: ['super_admin', 'energy_admin'] }
     ]
   },
   {
@@ -108,6 +120,30 @@ export const menuTree: MenuNode[] = [
 
 /** 扁平化菜单（用于按 path 查标题） */
 export const flatMenu: MenuNode[] = menuTree.flatMap((m) => [m, ...(m.children ?? [])]);
+
+/** 某个菜单节点对指定角色是否可见（roles 空 = 不限制） */
+export function nodeVisible(node: MenuNode, role: string | undefined): boolean {
+  return !node.roles?.length || (role ? node.roles.includes(role) : false);
+}
+
+/** 按角色过滤后的菜单树：子项全部不可见的分组整组隐藏（v1.10.0） */
+export function visibleMenuTree(role: string | undefined): MenuNode[] {
+  return menuTree
+    .map((node) => {
+      if (!nodeVisible(node, role)) return null;
+      if (!node.children) return node;
+      const children = node.children.filter((c) => nodeVisible(c, role));
+      return children.length ? { ...node, children } : null;
+    })
+    .filter((n): n is MenuNode => n !== null);
+}
+
+/** 角色 + 路径：路由级兜底校验（直接敲 URL 也要拦住） */
+export function canAccess(path: string, role: string | undefined): boolean {
+  const node = flatMenu.find((n) => n.path === path);
+  if (!node) return true; // 非菜单路由（如详情页）不在菜单权限管辖内
+  return nodeVisible(node, role);
+}
 
 /** 根据 path 生成面包屑，如 /energy/electric → ['能源计量', '电计量'] */
 export function breadcrumbOf(path: string): string[] {

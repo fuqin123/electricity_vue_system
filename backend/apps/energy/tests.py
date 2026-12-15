@@ -15,7 +15,8 @@ from io import StringIO
 from unittest import mock
 
 from django.core.management import call_command
-from django.test import Client, RequestFactory, TestCase
+from django.test import Client, RequestFactory, TestCase, override_settings
+from django.utils import timezone
 
 from apps.energy.collectors.base import BaseCollector, CollectResult, get_path
 from apps.energy.collectors.modbus_rtu import ModbusRtuOverTcpCollector, decode_registers
@@ -24,7 +25,9 @@ from apps.energy.management.commands import collect_production
 from apps.energy.management.commands import collect_production_realtime
 from apps.energy.management.commands.ingest_production import write_production
 from apps.energy import api
+from apps.energy import auth as auth_service
 from apps.energy.models import (
+    AdminUser,
     CostWaterDaily,
     EnergyAlarm,
     EnergyGateway,
@@ -5908,3 +5911,287 @@ class AuxFocusedProductionTests(TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         body = res.json()
         self.assertEqual(body["production"]["values"], [100.0], "生产线口径只取本线产量")
+
+
+@override_settings(EEP_AUTH_ENABLED=True)
+class AdminAuthTests(TestCase):
+    """v1.10.0：后台接口鉴权与角色写保护。
+
+    口径：
+      · /api/admin/* 必须带有效 Bearer 令牌，否则 401；
+      · viewer 角色可以 GET，写操作一律 403（防止误改采集相关配置）；
+      · 可写角色（super_admin / energy_admin）不受限；
+      · /api/energy/* 与 /healthz 保持无鉴权（大屏是车间固定屏，有意放开）；
+      · /api/auth/login 不需要令牌，logout 吊销令牌。
+    """
+
+    ADMIN = {"username": "root", "password": "S3cret-pw", "role": "super_admin"}
+    VIEWER = {"username": "watcher", "password": "View-pw-1", "role": "viewer"}
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.contrib.auth.hashers import make_password
+
+        cls.admin = AdminUser.objects.create(
+            username=cls.ADMIN["username"],
+            password_hash=make_password(cls.ADMIN["password"]),
+            role=cls.ADMIN["role"],
+        )
+        cls.viewer = AdminUser.objects.create(
+            username=cls.VIEWER["username"],
+            password_hash=make_password(cls.VIEWER["password"]),
+            role=cls.VIEWER["role"],
+        )
+
+    def _login(self, account: dict) -> str:
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": account["username"], "password": account["password"]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()["token"]
+
+    def test_登录成功返回令牌与角色(self):
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": self.ADMIN["username"], "password": self.ADMIN["password"]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertTrue(body["token"])
+        self.assertEqual(body["user"]["role"], "super_admin")
+        self.assertEqual(body["user"]["roleName"], "超级管理员")
+        self.assertIn("avatarText", body["user"], "响应形状与前端 LoginResult 对齐")
+
+    def test_密码错误与停用账号统一返回401(self):
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": self.ADMIN["username"], "password": "wrong-pw"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 401)
+        self.assertIn("detail", res.json())
+
+        self.admin.status = AdminUser.STATUS_DISABLED
+        self.admin.save(update_fields=["status", "updated_at"])
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": self.ADMIN["username"], "password": self.ADMIN["password"]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 401, "停用账号即使密码正确也拒绝")
+
+    def test_后台接口无令牌返回401(self):
+        res = Client().get("/api/admin/gateways")
+        self.assertEqual(res.status_code, 401)
+        # 兼容旧前缀同样受保护
+        self.assertEqual(Client().get("/api/energy/admin/gateways").status_code, 401)
+        # 健康检查不鉴权；路径穿越绕不过前缀判断（中间件先 normpath 再比对）
+        self.assertEqual(Client().get("/healthz").status_code, 200)
+        self.assertEqual(Client().get("/healthz/../api/admin/gateways").status_code, 401)
+
+    def test_viewer可读但写操作一律403(self):
+        token = self._login(self.VIEWER)
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(c.get("/api/admin/gateways").status_code, 200, "viewer 可以读")
+        res = c.post(
+            "/api/admin/energy-users",
+            data=json.dumps({"username": "x", "nickname": "x"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 403, "viewer 写操作被中间件拦截")
+        self.assertIn("只读", res.json()["detail"])
+
+    def test_admin可写(self):
+        token = self._login(self.ADMIN)
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {token}")
+        res = c.post(
+            "/api/admin/energy-users",
+            data=json.dumps({"username": "x", "nickname": "x"}),
+            content_type="application/json",
+        )
+        self.assertNotEqual(res.status_code, 403, "管理员写操作放行（其余校验由视图负责）")
+
+    def test_logout吊销令牌(self):
+        token = self._login(self.ADMIN)
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {token}")
+        self.assertEqual(c.get("/api/admin/gateways").status_code, 200)
+        self.assertEqual(c.post("/api/auth/logout").status_code, 200)
+        self.assertEqual(
+            c.get("/api/admin/gateways").status_code, 401, "吊销后的令牌必须立刻失效"
+        )
+
+    def test_过期令牌返回401(self):
+        raw = auth_service.issue_token(self.admin, now=timezone.now() - timedelta(hours=169))
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {raw}")
+        self.assertEqual(c.get("/api/admin/gateways").status_code, 401)
+
+
+class ConsistencyAlarmTests(TestCase):
+    """v1.10.0：日汇总对账告警 —— rollup 停摆时日行缺失 / 电汽数值偏离要能报出来。
+
+    口径（与 `_rule_consistency` 一致）：
+      · 只查已完整结算的生产日（D−2、D−3）；
+      · 小时表有可信数据而日行缺失 → 报「缺失」；
+      · 电 / 汽：偏差 > max(1, 1%) → 报「偏离」；
+      · 水：只查缺失（日边界补算的补算值本来就不等于小时之和）。
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.now = datetime(2026, 12, 13, 10, 0, 0)
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W811", line_name="对账一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-CONS", name="对账网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.elec = EnergyMeter.objects.create(
+            code="E-CONS-01", name="对账电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+        )
+        cls.water = EnergyMeter.objects.create(
+            code="W-CONS-01", name="对账水表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+
+    def _hourly(self, meter, day, hours, value="10"):
+        for h in hours:
+            stat_date, stat_hour = B.hour_bucket(day, h)
+            EnergyHourly.objects.create(
+                meter=meter, line=meter.line, energy_type=meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal(value), quality=EnergyHourly.Q_OK,
+            )
+
+    def _target_day(self):
+        return B.production_day(self.now) - timedelta(days=2)
+
+    def test_日行缺失而小时有数据时报缺失(self):
+        day = self._target_day()
+        self._hourly(self.elec, day, [10, 11])
+        EnergyAlarm.objects.all().delete()
+
+        alerts.evaluate(now=self.now, categories={EnergyAlarm.CAT_CONSISTENCY})
+        alarm = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_CONSISTENCY).first()
+        self.assertIsNotNone(alarm, "日行缺失应触发对账告警")
+        self.assertIn("日汇总缺失", alarm.content)
+
+    def test_电汽数值偏离超阈值时报警(self):
+        day = self._target_day()
+        self._hourly(self.elec, day, [10, 11], "50")  # 小时合计 100
+        EnergyDaily.objects.create(
+            line=self.line, energy_type=self.elec.energy_type, stat_date=day,
+            consumption=Decimal("150"), unit="kWh",
+        )
+
+        alerts.evaluate(now=self.now, categories={EnergyAlarm.CAT_CONSISTENCY})
+        alarm = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_CONSISTENCY).first()
+        self.assertIsNotNone(alarm)
+        self.assertIn("偏离", alarm.content)
+
+    def test_水的补算差值不按偏离报警(self):
+        day = self._target_day()
+        self._hourly(self.water, day, [10, 11], "5")  # 小时合计 10
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.water.energy_type, stat_date=day,
+            consumption=Decimal("120"), unit="t",  # 日边界补算值，设计内偏离
+        )
+
+        alerts.evaluate(now=self.now, categories={EnergyAlarm.CAT_CONSISTENCY})
+        self.assertFalse(
+            EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_CONSISTENCY).exists(),
+            "水的补算差值是设计内行为，不能报偏离",
+        )
+
+    def test_一致时不报警且旧告警自愈(self):
+        day = self._target_day()
+        self._hourly(self.elec, day, [10, 11], "50")
+        EnergyDaily.objects.create(
+            line=self.line, energy_type=self.elec.energy_type, stat_date=day,
+            consumption=Decimal("100"), unit="kWh",
+        )
+        EnergyAlarm.objects.create(
+            code=f"CONSISTENCY:{day:%Y-%m-%d}:{self.line.id}:{self.elec.energy_type_id}",
+            category=EnergyAlarm.CAT_CONSISTENCY, level=EnergyAlarm.LEVEL_MAJOR,
+            source="旧告警", content="历史遗留", status=EnergyAlarm.STATUS_ACTIVE,
+            occurred_at=self.now, last_at=self.now,
+        )
+
+        alerts.evaluate(now=self.now, categories={EnergyAlarm.CAT_CONSISTENCY})
+        self.assertFalse(
+            EnergyAlarm.objects.filter(
+                category=EnergyAlarm.CAT_CONSISTENCY, status=EnergyAlarm.STATUS_ACTIVE
+            ).exists(),
+            "数据一致后旧告警应自动恢复",
+        )
+
+
+@override_settings(EEP_AUTH_ENABLED=True)
+class DashboardExportTests(TestCase):
+    """v1.10.0：数据中心 CSV 导出 —— 同参数、同口径，登录即可导（viewer 也行）。
+
+    本类显式开启鉴权（EEP_AUTH_ENABLED）：要验证「未登录 401 / viewer 可读」。
+    """
+
+    DAY = datetime(2026, 10, 22).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W812", line_name="导出一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-EXP", name="导出网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="E-EXP-01", name="导出电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+        )
+        EnergyHourly.objects.create(
+            meter=cls.meter, line=cls.line, energy_type=cls.meter.energy_type,
+            stat_date=cls.DAY, stat_hour=10, consumption=Decimal("42"), quality=EnergyHourly.Q_OK,
+        )
+        from django.contrib.auth.hashers import make_password
+
+        cls.admin = AdminUser.objects.create(
+            username="exp-admin", password_hash=make_password("Export-pw"), role=AdminUser.ROLE_SUPER_ADMIN
+        )
+        cls.viewer = AdminUser.objects.create(
+            username="exp-view", password_hash=make_password("Export-pw"), role=AdminUser.ROLE_VIEWER
+        )
+
+    def _login(self, user: AdminUser) -> str:
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": user.username, "password": "Export-pw"}),
+            content_type="application/json",
+        )
+        return res.json()["token"]
+
+    def test_导出内容与图表同口径(self):
+        token = self._login(self.admin)
+        res = Client().get(
+            f"/api/admin/export/dashboard.csv?from={self.DAY} 10&to={self.DAY} 10&granularity=hour",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/csv", res["Content-Type"])
+        text = res.content.decode("utf-8-sig")
+        self.assertIn("期间,电量(kWh)", text, "表头与列序固定")
+        self.assertIn("10-22 10:00,42", text, "小时电量与 _hour_matrix 同源")
+
+    def test_未登录401且viewer可导出(self):
+        self.assertEqual(
+            Client().get("/api/admin/export/dashboard.csv?granularity=day").status_code, 401
+        )
+        token = self._login(self.viewer)
+        res = Client().get(
+            f"/api/admin/export/dashboard.csv?from={self.DAY}&to={self.DAY}&granularity=day",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(res.status_code, 200, "导出是读操作，viewer 放行")

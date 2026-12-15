@@ -7,6 +7,8 @@ interface UserInfo {
   nickname: string;
   roleName: string;
   avatarText: string;
+  /** 角色编码：super_admin / energy_admin 可写，viewer 只读（v1.10.0） */
+  role?: string;
 }
 
 const USER_KEY = 'eep_user';
@@ -28,6 +30,8 @@ export const useAuthStore = defineStore('auth', () => {
 
   const isLoggedIn = computed(() => Boolean(token.value));
   const displayName = computed(() => user.value?.nickname ?? user.value?.username ?? '未登录');
+  /** 角色编码；菜单过滤与页面可见性据此判定（v1.10.0） */
+  const role = computed(() => user.value?.role ?? '');
 
   async function login(payload: LoginPayload): Promise<void> {
     loading.value = true;
@@ -53,5 +57,5 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  return { token, user, loading, isLoggedIn, displayName, login, logout };
+  return { token, user, loading, isLoggedIn, displayName, role, login, logout };
 });

@@ -112,10 +112,13 @@ fi
 if [ "${EEP_AUTO_SEED:-true}" = "true" ]; then
     # 两个 seed 都只补「库里没有的」，不覆盖后台改过的记录（source=admin），
     # 所以每次容器启动都可以重跑。
-    echo "[eep] seed_registry / seed_params / seed_product_codes..."
+    echo "[eep] seed_registry / seed_params / seed_product_codes / seed_admin..."
     python manage.py seed_registry
     python manage.py seed_params
     python manage.py seed_product_codes
+    # 后台登录账号（v1.10.0）：库内没有任何账号时才建默认 admin/admin123，
+    # 已有账号绝不覆盖；改密用 seed_admin --reset-password
+    python manage.py seed_admin
 fi
 
 echo "[eep] 启动主进程：$*"
