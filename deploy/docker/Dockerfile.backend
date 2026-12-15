@@ -60,7 +60,9 @@ USER eep
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+# start-period 给足 3 分钟：entrypoint 要等库（最多 120s）+ 迁移 + 4 个 seed，
+# 工控机慢盘上 gunicorn 起来前超过 2 分钟是正常的，别在这个窗口里判死刑。
+HEALTHCHECK --interval=30s --timeout=5s --start-period=180s --retries=3 \
   CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=4)" || exit 1
 
 ENTRYPOINT ["/usr/local/bin/eep-entrypoint"]

@@ -47,7 +47,7 @@ class Command(BaseCommand):
         parser.add_argument("--disable", action="store_true", help="停用指定账号")
         parser.add_argument("--list", action="store_true", help="只列出账号，不做任何改动")
 
-    def handle(self, *args, opts):
+    def handle(self, *args, **opts):
         if opts["list"]:
             for u in AdminUser.objects.order_by("username"):
                 self.stdout.write(

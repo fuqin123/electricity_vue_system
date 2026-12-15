@@ -6195,3 +6195,51 @@ class DashboardExportTests(TestCase):
             HTTP_AUTHORIZATION=f"Bearer {token}",
         )
         self.assertEqual(res.status_code, 200, "导出是读操作，viewer 放行")
+
+
+class SeedAdminTests(TestCase):
+    """v1.10.0：seed_admin 幂等口径 + handle 签名（B-568）。
+
+    ⚠ handle 必须 `**opts`：Django 会把 verbosity 等框架参数一并传入，
+      少一个 `*` 就是 TypeError —— 容器 entrypoint 里 `set -e` 会当场退出，
+      backend 起不来、采集容器跟着「dependency failed to start」。
+      本用例用 call_command（同样会传 verbosity）锁死这个签名。
+    """
+
+    def test_无账号时创建默认管理员(self):
+        out = StringIO()
+        call_command("seed_admin", stdout=out)
+        user = AdminUser.objects.get(username="admin")
+        self.assertEqual(user.role, AdminUser.ROLE_SUPER_ADMIN)
+        self.assertIn("admin123", out.getvalue(), "默认密码要在输出里提示修改")
+
+    def test_已有账号时不覆盖(self):
+        from django.contrib.auth.hashers import make_password
+
+        AdminUser.objects.create(
+            username="admin", nickname="已改密", password_hash=make_password("real-pw-1")
+        )
+        out = StringIO()
+        call_command("seed_admin", stdout=out)
+        user = AdminUser.objects.get(username="admin")
+        self.assertEqual(user.nickname, "已改密", "已存在的账号绝不能被默认数据覆盖")
+        self.assertIn("跳过", out.getvalue())
+
+    def test_创建viewer与重置密码(self):
+        call_command("seed_admin", "--username", "watcher", "--password", "View-pw-1", "--role", "viewer")
+        user = AdminUser.objects.get(username="watcher")
+        self.assertEqual(user.role, AdminUser.ROLE_VIEWER)
+
+        call_command("seed_admin", "--username", "watcher", "--reset-password", "New-pw-99")
+        user.refresh_from_db()
+        self.assertTrue(user.password_hash.startswith("pbkdf2_"), "密码应已重新哈希")
+
+    def test_登录接口可用种子账号进入(self):
+        call_command("seed_admin")
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": "admin", "password": "admin123"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.json()["user"]["role"], AdminUser.ROLE_SUPER_ADMIN)
