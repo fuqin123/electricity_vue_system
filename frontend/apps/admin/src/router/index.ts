@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
-import { TOKEN_KEY } from '@eep/shared';
-import { canAccess, USER_KEY } from '@eep/shared';
+import { TOKEN_KEY, USER_KEY } from '@eep/shared';
+import { canAccess } from './menu';
 import { ElMessage } from 'element-plus';
 import AdminLayout from '@/layout/AdminLayout.vue';
 
