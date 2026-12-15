@@ -16,4 +16,3 @@ allowBuilds:
 nodeLinker: hoisted
 
 # 仓库缓存放在项目上一级目录，避免 E:\ 根目录写入权限不足
-storeDir: E:\能源产效管理平台\.pnpm-store

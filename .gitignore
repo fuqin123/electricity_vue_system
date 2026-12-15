@@ -76,3 +76,6 @@ frontend/*-dist.tar.gz
 deploy/docker/.env
 deploy/docker/data/
 .qoder-credits/
+
+# pnpm 仓库缓存（任何位置都不该入库）
+.pnpm-store/
