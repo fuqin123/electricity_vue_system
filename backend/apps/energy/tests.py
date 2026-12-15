@@ -4681,6 +4681,29 @@ class WaterDailyFallbackTests(TestCase):
         self.assertEqual(row.consumption, Decimal("10999.000"))
         self.assertEqual(row.covered_count, 24)
 
+    def test_计量点诊断命令输出全链路(self):
+        """v1.9.4：meter_diagnose 一条命令输出采集→小时→日汇总→补算五段排查数据。"""
+        self._reading(B.day_start(self.DAY), "1000")
+        self._reading(B.day_end(self.DAY), "1120")
+        self._hourly(10, "1")
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
+
+        out = StringIO()
+        call_command(
+            "meter_diagnose", "--meter", "W-FB-01", "--since", self.DAY.isoformat(),
+            stdout=out,
+        )
+        text = out.getvalue()
+        self.assertIn("① 计量点概况", text)
+        self.assertIn("② 原始读数", text)
+        # --since 起只看 7 天，两条边界读数分属 10-22 / 10-23 各 1 条
+        self.assertEqual(text.count("成功    1 条"), 2)
+        self.assertIn("③ 小时差值质量", text)
+        self.assertIn("④ 日汇总行", text)
+        self.assertIn("⑤ 日边界补算现状", text)
+        self.assertIn("补算上限 = max_hourly×24 = 12000.000", text)
+        self.assertIn("补算值 120.000", text, "日边界差值 120 应能正常补算出来")
+
     def test_大屏昨日用水也走同一补算口径(self):
         """`_utility_metric` 的昨日合计是另一条直接读小时表的路径，必须同口径。"""
         self._hourly(8, "1")
@@ -4924,7 +4947,7 @@ class PlcProductionTests(TestCase):
         self.assertEqual(self.line.product, "七喜 500")
 
     def test_10分钟实时采集独立基准并回写VD200与VD204(self):
-        """实时采集不碰小时基准，写实时表，并回写本小时累计/10分钟差值。"""
+        """实时采集不碰小时基准，写实时表；VD200 写滚动 1 小时差值、VD204 写 10 分钟差值。"""
         VarietyCode.objects.update_or_create(code=2, defaults={"name": "七喜"})
         CapacityCode.objects.update_or_create(
             code=2, defaults={"capacity_ml": 500, "standard_in_count": 15}
@@ -4983,7 +5006,9 @@ class PlcProductionTests(TestCase):
             [
                 (self.device, Decimal("296.000"), Decimal("296.000")),
                 (self.device, Decimal("300.000"), Decimal("4.000")),
-                (self.device, Decimal("2.000"), Decimal("2.000")),
+                # v1.9.4：11:10 的 VD200 = 最近 1 小时差值 = 槽 [10:20, 11:10] 之和
+                # = 4 + 2 = 6，正好等于读数 11:10 − 10:10 = 1302 − 1296（telescoping）
+                (self.device, Decimal("6.000"), Decimal("2.000")),
             ],
         )
         # 实时采集不写小时产量/标箱表
@@ -4995,7 +5020,8 @@ class PlcProductionTests(TestCase):
             bytearray(struct.pack(">i", 296)),
         )
 
-    def test_实时回写同时写VD200本小时累计与VD204十分钟差值(self):
+    def test_实时回写同时写VD200滚动一小时差值与VD204十分钟差值(self):
+        """v1.9.4：VD200 = 最近 1 小时产量差值（滚动窗口），不再是小时累计。"""
         class FakeClient:
             def __init__(self):
                 self.store = {}
@@ -5020,6 +5046,41 @@ class PlcProductionTests(TestCase):
             fake.store[(plc_service.HOURLY_CASES_DB, plc_service.REALTIME_CASES_OFFSET)],
             struct.pack(">i", 4),
         )
+
+    def test_VD200滚动差值在缺槽时按现有槽求和(self):
+        """缺槽（某次读取失败）时滚动差值宁可偏小也不伪造。
+
+        8:20 成功、8:30 失败、8:40 成功（差值跨了 20 分钟）、8:50 成功；
+        8:50 的 VD200 = 窗口 [8:00, 8:50] 内现有槽之和（10+30+10=50），
+        缺的那一槽不补、不猜。
+        """
+        self.device.mode = PlcDevice.MODE_SNAP7
+        self.device.host = "127.0.0.1"
+        self.device.save(update_fields=["mode", "host"])
+
+        def ok(value: str):
+            return [{"point": self.point, "value": Decimal(value), "error": ""}]
+
+        fail = [{"point": self.point, "value": None, "error": "read timeout"}]
+
+        with mock.patch.object(
+            plc_service,
+            "read_points",
+            side_effect=[ok("1000"), ok("1010"), fail, ok("1030"), ok("1040")],
+        ), mock.patch.object(plc_service, "_write_realtime_cases") as write:
+            for minute in (10, 20, 30, 40, 50):
+                plc_service.collect_device_realtime(
+                    self.device, now=datetime(2026, 11, 20, 8, minute, 0)
+                )
+
+        rows = list(ProductionRealtime.objects.order_by("stat_time"))
+        # 8:20 槽 = 10；8:30 失败无行；8:40 槽 = 20（跨缺口的差值 1030−1010）；8:50 槽 = 10
+        self.assertEqual(
+            [(r.stat_time.minute, r.cases) for r in rows],
+            [(20, Decimal("10.000")), (40, Decimal("20.000")), (50, Decimal("10.000"))],
+        )
+        # 最后一次回写：窗口 [8:00, 8:50] 现有槽之和 = 40；VD204 = 本次 10 分钟差值 10
+        self.assertEqual(write.call_args_list[-1].args[1:], (Decimal("40.000"), Decimal("10.000")))
 
     def test_实时采集按10分钟节拍判断是否到期(self):
         cmd = collect_production_realtime.Command()

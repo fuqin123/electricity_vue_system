@@ -10,7 +10,8 @@
 与小时采集 `collect_production` 完全独立：
   · 使用点位自己的 `realtime_last_value`，不影响小时差值；
   · 写 `production_realtime`；
-  · 把当前小时累计箱数写 VD200、最近 10 分钟箱数差值写 VD204。
+  · 每 10 分钟把「最近 1 小时产量差值」（滚动窗口，如 9:10 写 9:10−8:10 的差值，
+    v1.9.4 起不再写小时差值/小时累计）写 VD200、最近 10 分钟箱数差值写 VD204。
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ from ...services import plc
 
 
 class Command(BaseCommand):
-    help = "每 10 分钟读取产量点位，写实时产量表并回写 PLC VD200/VD204"
+    help = "每 10 分钟读取产量点位，写实时产量表，并把滚动 1 小时差值/10 分钟差值回写 PLC VD200/VD204"
 
     def add_arguments(self, parser):
         parser.add_argument("--device", help="只采集指定设备编号")

@@ -12,7 +12,8 @@
     `line` 或 `counts_output=False` 的设备只采集、不计产；
   · 小时采集只负责小时箱数 / 标箱，不写 PLC；
   · 10 分钟实时采集用独立基准，写 `production_realtime`，并把
-    当前小时累计箱数写 VD200、最近 10 分钟箱数差值写 VD204（不写标箱值）。
+    最近 1 小时产量差值（滚动窗口，v1.9.4）写 VD200、
+    最近 10 分钟箱数差值写 VD204（不写标箱值）。
 
 ⚠ 采集只在后台/命令行触发，接口层不直接连 PLC —— Web 请求不能被设备超时拖住。
 """
@@ -46,7 +47,8 @@ logger = logging.getLogger(__name__)
 
 Q3 = Decimal("0.001")
 
-#: 回写地址：VD200 = 当前小时累计箱数，VD204 = 最近 10 分钟箱数差值
+#: 回写地址（v1.9.4）：VD200 = 最近 1 小时产量差值（滚动窗口，每 10 分钟刷新），
+#: VD204 = 最近 10 分钟箱数差值。VD200 不再写「当前小时累计」/「小时差值」。
 HOURLY_CASES_DB = 1
 HOURLY_CASES_OFFSET = 200
 REALTIME_CASES_OFFSET = 204
@@ -188,19 +190,19 @@ def _hourly_cases_payload(cases: Decimal) -> bytearray:
 
 
 def _write_realtime_cases(
-    device: PlcDevice, hour_cases: Decimal, slot_cases: Decimal
+    device: PlcDevice, rolling_cases: Decimal, slot_cases: Decimal
 ) -> None:
-    """把当前小时累计箱数与最近 10 分钟箱数差值写到对应 PLC。
+    """把最近 1 小时产量差值与最近 10 分钟箱数差值写到对应 PLC。
 
     V 区在 S7-200 SMART 协议上就是 DB1：
-      · VD200 = 当前小时累计箱数；
+      · VD200 = 最近 1 小时产量差值（滚动窗口，如 9:10 的读数 − 8:10 的读数）；
       · VD204 = 最近 10 分钟箱数差值。
     只写箱数，不写标箱值；写入失败由调用方记录，不反向影响采集。
     """
     client = _connect_client(device)
     try:
         client.db_write(
-            HOURLY_CASES_DB, HOURLY_CASES_OFFSET, _hourly_cases_payload(hour_cases)
+            HOURLY_CASES_DB, HOURLY_CASES_OFFSET, _hourly_cases_payload(rolling_cases)
         )
         client.db_write(
             HOURLY_CASES_DB, REALTIME_CASES_OFFSET, _hourly_cases_payload(slot_cases)
@@ -488,7 +490,8 @@ def collect_device_realtime(
       · 差值基准用 `PlcPoint.realtime_last_value / realtime_last_at`，
         不碰小时采集的 `last_value / last_at`，避免把小时差值切碎；
       · 不写 `production_hourly / production_counter_hourly / production_case_hourly`；
-      · VD200 写当前小时累计箱数，VD204 写本次 10 分钟箱数差值。
+      · VD200 写最近 1 小时产量差值（滚动 60 分钟窗口，v1.9.4 起不再写
+        当前小时累计 / 小时差值），VD204 写本次 10 分钟箱数差值。
     """
     now = now or datetime.now()
     results = read_points(device, now=now, force_simulated=force_simulated)
@@ -630,6 +633,7 @@ def collect_device_realtime(
             row.factor = Decimal(standard_in) if standard_in is not None else None
             row.save()
 
+            # 当前小时累计仍留在表里供页面展示；VD200 的回写口径见下面 rolling。
             hour_total = (
                 ProductionRealtime.objects.filter(
                     line_id=line_id, stat_date=stat_date, stat_hour=stat_hour
@@ -638,7 +642,22 @@ def collect_device_realtime(
             )
             row.hour_cases = hour_total
             row.save(update_fields=["hour_cases", "updated_at"])
-            write_back[line_id] = (hour_total, row.cases)
+
+            # v1.9.4：VD200 改写「滚动 1 小时产量差值」。10 分钟槽的差值首尾相接
+            # （槽 T = 读数(T) − 读数(T−10 分)），所以 [stat_time−50 分, stat_time]
+            # 共 6 槽求和在 telescoping 后正好等于「本次读数 − 60 分钟前的读数」
+            # （如 9:10 的 6 槽 = 8:20…9:10，等于 9:10 − 8:10）；缺槽时按现有槽
+            # 求和，宁可偏小也不伪造——那 10 分钟本来就没采到数。
+            window_start = stat_time - timedelta(minutes=50)
+            rolling_total = (
+                ProductionRealtime.objects.filter(
+                    line_id=line_id,
+                    stat_time__gte=window_start,
+                    stat_time__lte=stat_time,
+                ).aggregate(total=Sum("cases"))["total"]
+                or Decimal(0)
+            )
+            write_back[line_id] = (rolling_total, row.cases)
 
     # 只有「所有有箱数点位的线都算出了有效差值」才回写，避免写半截数据。
     if (
@@ -647,10 +666,10 @@ def collect_device_realtime(
         and not force_simulated
         and device.mode != PlcDevice.MODE_SIMULATED
     ):
-        hour_total = sum((item[0] for item in write_back.values()), Decimal(0))
+        rolling_total = sum((item[0] for item in write_back.values()), Decimal(0))
         slot_total = sum((item[1] for item in write_back.values()), Decimal(0))
         try:
-            _write_realtime_cases(device, hour_total, slot_total)
+            _write_realtime_cases(device, rolling_total, slot_total)
         except Exception as exc:  # noqa: BLE001 - 回写失败不能反向影响实时入库
             notes.append(f"VD{HOURLY_CASES_OFFSET}/VD{REALTIME_CASES_OFFSET} 回写失败：{exc}")
             logger.warning(
