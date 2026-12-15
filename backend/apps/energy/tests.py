@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import struct
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal
 from io import StringIO
 from unittest import mock
@@ -6243,3 +6243,216 @@ class SeedAdminTests(TestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["user"]["role"], AdminUser.ROLE_SUPER_ADMIN)
+
+
+@override_settings(EEP_AUTH_ENABLED=True)
+class AdminAccountAndRoleMenuTests(TestCase):
+    """v1.11.0：账号管理 / 角色菜单权限 API（仅超级管理员）与登录下发 menus。"""
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.contrib.auth.hashers import make_password
+
+        cls.super = AdminUser.objects.create(
+            username="root", password_hash=make_password("Root-pw-1"), role=AdminUser.ROLE_SUPER_ADMIN
+        )
+        cls.energy = AdminUser.objects.create(
+            username="energy", password_hash=make_password("Energy-pw"), role=AdminUser.ROLE_ENERGY_ADMIN
+        )
+        cls.ws = ProductionLine.default_workshop()
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-ADM", name="账号网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="E-ADM-01", name="账号电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.ws, gateway=cls.gw, unit="kWh",
+        )
+
+    def _login(self, user: AdminUser) -> str:
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": user.username, "password": "Root-pw-1" if user is self.super else "Energy-pw"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()["token"]
+
+    def test_账号管理仅超级管理员(self):
+        super_token = self._login(self.super)
+        energy_token = self._login(self.energy)
+        c = Client()
+        self.assertEqual(c.get("/api/admin/auth/accounts", HTTP_AUTHORIZATION=f"Bearer {super_token}").status_code, 200)
+        res = c.get("/api/admin/auth/accounts", HTTP_AUTHORIZATION=f"Bearer {energy_token}")
+        self.assertEqual(res.status_code, 403, "能源管理员无权管理账号")
+        res = c.get("/api/admin/auth/accounts")
+        self.assertEqual(res.status_code, 401)
+
+    def test_创建停用账号与令牌清理(self):
+        super_token = self._login(self.super)
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {super_token}")
+        res = c.post(
+            "/api/admin/auth/accounts/create",
+            data=json.dumps({"username": "watcher", "password": "View-pw-1", "role": "viewer", "nickname": "查看"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 201, res.content)
+        # 新账号能登录
+        login_res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": "watcher", "password": "View-pw-1"}),
+            content_type="application/json",
+        )
+        self.assertEqual(login_res.status_code, 200)
+        watcher_token = login_res.json()["token"]
+        watcher_c = Client(HTTP_AUTHORIZATION=f"Bearer {watcher_token}")
+        self.assertEqual(watcher_c.get("/api/admin/gateways").status_code, 200)
+        # 停用后令牌立刻失效
+        uid = res.json()["id"]
+        res = c.patch(
+            f"/api/admin/auth/accounts/{uid}",
+            data=json.dumps({"status": "disabled"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(watcher_c.get("/api/admin/gateways").status_code, 401, "停用后旧令牌必须失效")
+
+    def test_角色菜单保存与登录下发(self):
+        super_token = self._login(self.super)
+        c = Client(HTTP_AUTHORIZATION=f"Bearer {super_token}")
+        paths = ["/dashboard", "/energy", "/energy/usage", "/alarm", "/alarm/realtime"]
+        res = c.put(
+            "/api/admin/auth/role-menus/viewer",
+            data=json.dumps({"paths": paths}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        # 登录响应下发保存过的菜单
+        login_res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": "energy", "password": "Energy-pw"}),
+            content_type="application/json",
+        )
+        self.assertIn("menus", login_res.json()["user"], "登录响应必须下发 menus")
+        # viewer 登录拿到的菜单就是保存的清单
+        call_command("seed_admin")  # 先建 viewer 种子账号? viewer 由上一用例建过但用例隔离——此处重建
+        res = Client().post(
+            "/api/admin/auth/accounts/create",
+            data=json.dumps({"username": "v2", "password": "View-pw-1", "role": "viewer"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {super_token}",
+        )
+        login_res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": "v2", "password": "View-pw-1"}),
+            content_type="application/json",
+        )
+        self.assertEqual(sorted(login_res.json()["user"]["menus"]), sorted(paths))
+        # 超管角色不可编辑
+        res = c.put(
+            "/api/admin/auth/role-menus/super_admin",
+            data=json.dumps({"paths": ["/dashboard"]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400)
+        # 能源管理员无权改角色菜单
+        energy_token = self._login(self.energy)
+        res = Client().put(
+            "/api/admin/auth/role-menus/viewer",
+            data=json.dumps({"paths": ["/dashboard"]}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {energy_token}",
+        )
+        self.assertEqual(res.status_code, 403)
+
+
+@override_settings(EEP_AUTH_ENABLED=True)
+class BatchAckAndExportTests(TestCase):
+    """v1.11.0：告警批量确认 + 用量 / 读数 / 告警 CSV 导出。"""
+
+    DAY = datetime(2026, 10, 22).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.contrib.auth.hashers import make_password
+
+        cls.admin = AdminUser.objects.create(
+            username="ba-admin", password_hash=make_password("Ba-pw-123"), role=AdminUser.ROLE_SUPER_ADMIN
+        )
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W813", line_name="批量一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-BA", name="批量网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        # ⚠ 电表必须挂在产线节点上：车间口径 = 产线 + 辅机节点电表之和
+        cls.meter = EnergyMeter.objects.create(
+            code="E-BA-01", name="批量电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+        )
+        EnergyHourly.objects.create(
+            meter=cls.meter, line=cls.line, energy_type=cls.meter.energy_type,
+            stat_date=cls.DAY, stat_hour=10, consumption=Decimal("66"), quality=EnergyHourly.Q_OK,
+        )
+        # 日粒度车间序列读日汇总（已结算日不现算），补一条日行使导出有值
+        EnergyDaily.objects.create(
+            line=cls.line, energy_type=cls.meter.energy_type, stat_date=cls.DAY,
+            consumption=Decimal("66"), unit="kWh",
+        )
+        EnergyRaw.objects.create(
+            meter=cls.meter, line=cls.ws, energy_type=cls.meter.energy_type,
+            collect_time=datetime.combine(cls.DAY, time(10, 0, 0)), reading=Decimal("1000"), ok=True,
+        )
+        cls.alarm = EnergyAlarm.objects.create(
+            code="CONSISTENCY:test", category=EnergyAlarm.CAT_CONSISTENCY,
+            level=EnergyAlarm.LEVEL_MAJOR, source="批量测试", content="批量确认用告警",
+            status=EnergyAlarm.STATUS_ACTIVE, occurred_at=datetime(2026, 12, 15, 8, 0, 0),
+            last_at=datetime(2026, 12, 15, 8, 0, 0),
+        )
+
+    def _client(self) -> Client:
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": "ba-admin", "password": "Ba-pw-123"}),
+            content_type="application/json",
+        )
+        return Client(HTTP_AUTHORIZATION=f"Bearer {res.json()['token']}")
+
+    def test_批量确认与幂等重放(self):
+        c = self._client()
+        res = c.post(
+            "/api/admin/alarms/ack-batch",
+            data=json.dumps({"ids": [self.alarm.id, 99999], "by": "值班员"}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200)
+        body = res.json()
+        self.assertEqual(body["acked"], 1)
+        self.assertEqual(body["missing"], 1)
+        self.alarm.refresh_from_db()
+        self.assertEqual(self.alarm.status, EnergyAlarm.STATUS_ACKED)
+        self.assertEqual(self.alarm.acked_by, "值班员")
+        # 重放：已确认的跳过，不报错
+        res = c.post(
+            "/api/admin/alarms/ack-batch",
+            data=json.dumps({"ids": [self.alarm.id]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.json()["skipped"], 1)
+
+    def test_用量与读数与告警导出(self):
+        c = self._client()
+        res = c.get(f"/api/admin/export/usage.csv?date={self.DAY}&granularity=day")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/csv", res["Content-Type"])
+        self.assertIn("66", res.content.decode("utf-8-sig"), "小时用量应出现在导出里")
+
+        res = c.get(
+            f"/api/admin/export/readings.csv?from={self.DAY} 00&to={self.DAY} 23"
+        )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("1000", res.content.decode("utf-8-sig"), "原始读数应出现在导出里")
+
+        res = c.get("/api/admin/export/alarms.csv?status=active")
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("批量确认用告警", res.content.decode("utf-8-sig"))

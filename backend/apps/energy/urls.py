@@ -14,7 +14,7 @@
 
 from django.urls import path
 
-from . import api, production_api
+from . import api, auth, production_api
 
 #: 大屏只读组（挂在 /api/energy/ 下）
 energy_urlpatterns = [
@@ -45,10 +45,15 @@ _ADMIN_ROUTES = [
     ("quality", api.admin_quality, "admin-quality"),
     ("collect-logs", api.admin_collect_logs, "admin-collect-logs"),
     ("readings", api.admin_readings, "admin-readings"),
-    # 数据中心 CSV 导出（v1.10.0）：与 /api/energy/dashboard 同参数同口径
-    ("export/dashboard.csv", api.admin_export_dashboard, "admin-export-dashboard"),
     ("alarms", api.admin_alarms, "admin-alarms"),
     ("alarms/<int:pk>/ack", api.admin_alarm_ack, "admin-alarm-ack"),
+    # 批量确认（v1.11.0）：实时告警页多选后一次提交
+    ("alarms/ack-batch", api.admin_alarm_ack_batch, "admin-alarm-ack-batch"),
+    # CSV 导出（v1.10.0 看板 / v1.11.0 用量 / 读数 / 告警）：与页面接口同参数同口径
+    ("export/dashboard.csv", api.admin_export_dashboard, "admin-export-dashboard"),
+    ("export/usage.csv", api.admin_export_usage, "admin-export-usage"),
+    ("export/readings.csv", api.admin_export_readings, "admin-export-readings"),
+    ("export/alarms.csv", api.admin_export_alarms, "admin-export-alarms"),
     ("params", api.admin_params, "admin-params"),
     # 飞书通知配置 / 测试 / 联系人 / 通知记录（v1.9.0）
     ("feishu-config", api.admin_feishu_config, "admin-feishu-config"),
@@ -56,6 +61,12 @@ _ADMIN_ROUTES = [
     ("feishu-alert-logs", api.admin_feishu_alert_logs, "admin-feishu-alert-logs"),
     ("energy-users", api.admin_energy_users, "admin-energy-users"),
     ("energy-users/<int:pk>", api.admin_energy_user_detail, "admin-energy-user-detail"),
+    # 后台登录账号与角色菜单权限（v1.10.0 / v1.11.0，仅超级管理员，view 内校验）
+    ("auth/accounts", auth.admin_accounts, "admin-accounts"),
+    ("auth/accounts/create", auth.admin_account_create, "admin-account-create"),
+    ("auth/accounts/<int:pk>", auth.admin_account_update, "admin-account-update"),
+    ("auth/role-menus", auth.admin_role_menus, "admin-role-menus"),
+    ("auth/role-menus/<str:role>", auth.admin_role_menus_save, "admin-role-menus-save"),
     # 成本水手动补采（v1.8.8）：外部接口 11:30 未返回数据时的一次性补采入口
     ("cost-water/collect", api.admin_cost_water_collect, "admin-cost-water-collect"),
     # 视频监控配置（v1.7.5）：网关 IP / 端口 + 各产线 RTSP 源

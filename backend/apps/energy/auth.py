@@ -22,11 +22,12 @@ from posixpath import normpath
 
 from django.conf import settings as dj_settings
 from django.http import HttpRequest, JsonResponse
+from django.db import transaction
 from django.utils import timezone
 
 from eep import conf
 
-from .models import AdminUser, AdminToken
+from .models import AdminRoleMenu, AdminToken, AdminUser
 
 #: 鉴权覆盖的路径前缀：后台正式组 + v1.2.1 之前的兼容旧前缀
 PROTECTED_PREFIXES = ("/api/admin/", "/api/energy/admin/")
@@ -149,7 +150,9 @@ def login(request: HttpRequest) -> JsonResponse:
     raw, _expires = issue_token(user)
     user.last_login_at = timezone.now()
     user.save(update_fields=["last_login_at", "updated_at"])
-    return JsonResponse({"token": raw, "user": _user_payload(user)})
+    payload = _user_payload(user)
+    payload["menus"] = menus_for_role(user.role)
+    return JsonResponse({"token": raw, "user": payload})
 
 
 def logout(request: HttpRequest) -> JsonResponse:
@@ -167,4 +170,203 @@ def me(request: HttpRequest) -> JsonResponse:
     user = resolve_token(token_from_request(request))
     if user is None:
         return JsonResponse({"detail": "未登录或登录已过期，请重新登录"}, status=401)
-    return JsonResponse({"user": _user_payload(user)})
+    payload = _user_payload(user)
+    payload["menus"] = menus_for_role(user.role)
+    return JsonResponse({"user": payload})
+
+
+# ══════════════════════════════════════════════════════════════
+#  角色菜单权限（v1.11.0）—— 角色管理页「权限分配」的后端
+# ══════════════════════════════════════════════════════════════
+
+#: 各角色的内置默认可见路径（角色管理页保存前 / 库里没配置时的兜底）。
+#: 路径与 admin 前端 router/menu.ts 的 menuTree 一一对应。
+ROLE_MENU_DEFAULTS: dict[str, list[str]] = {
+    AdminUser.ROLE_SUPER_ADMIN: ["*"],
+    AdminUser.ROLE_ENERGY_ADMIN: [
+        "/dashboard",
+        "/production", "/production/line", "/production/product", "/production/code-map",
+        "/energy", "/energy/usage", "/energy/electric", "/energy/water", "/energy/steam", "/energy/report",
+        "/energy-config", "/energy-config/standard-unit", "/energy-config/price",
+        "/energy-config/meter-binding", "/energy-config/production-binding",
+        "/alarm", "/alarm/realtime", "/alarm/history", "/alarm/rule",
+        "/device", "/device/meter", "/device/gateway", "/device/plc",
+        "/device/readings", "/device/plc-readings", "/device/quality",
+        "/video",
+        "/log", "/log/collect", "/log/operation", "/log/login",
+        "/system", "/system/param", "/system/feishu", "/system/dict",
+    ],
+    AdminUser.ROLE_VIEWER: [
+        "/dashboard",
+        "/energy", "/energy/usage", "/energy/electric", "/energy/water", "/energy/steam", "/energy/report",
+        "/alarm", "/alarm/realtime", "/alarm/history",
+        "/device", "/device/readings", "/device/plc-readings", "/device/quality",
+        "/video",
+        "/log", "/log/collect",
+    ],
+}
+
+
+def menus_for_role(role: str) -> list[str]:
+    """角色的可见路径；库里没配置时回内置默认，super_admin 恒为 ['*']。"""
+    if role == AdminUser.ROLE_SUPER_ADMIN:
+        return ["*"]
+    rows = list(
+        AdminRoleMenu.objects.filter(role=role).order_by("menu_path").values_list("menu_path", flat=True)
+    )
+    return rows if rows else list(ROLE_MENU_DEFAULTS.get(role, []))
+
+
+def _require_super_admin(request: HttpRequest) -> JsonResponse | None:
+    """账号 / 角色权限管理只允许超级管理员操作（能源管理员也不行）。"""
+    user = getattr(request, "admin_user", None)
+    if user is None or user.role != AdminUser.ROLE_SUPER_ADMIN:
+        return JsonResponse({"detail": "账号与权限管理仅超级管理员可操作"}, status=403)
+    return None
+
+
+def admin_role_menus(request: HttpRequest) -> JsonResponse:
+    """GET：全部角色当前的可见路径（角色管理页渲染用）。仅超级管理员。"""
+    forbidden = _require_super_admin(request)
+    if forbidden is not None:
+        return forbidden
+    return JsonResponse(
+        {role: menus_for_role(role) for role, _label in AdminUser.ROLE_CHOICES}
+    )
+
+
+def admin_role_menus_save(request: HttpRequest, role: str) -> JsonResponse:
+    """PUT {paths: [...]}：整体替换某角色的可见路径。仅超级管理员。"""
+    if request.method != "PUT":
+        return JsonResponse({"detail": "仅支持 PUT"}, status=405)
+    forbidden = _require_super_admin(request)
+    if forbidden is not None:
+        return forbidden
+    if role not in dict(AdminUser.ROLE_CHOICES):
+        return JsonResponse({"detail": f"未知角色：{role}"}, status=400)
+    if role == AdminUser.ROLE_SUPER_ADMIN:
+        return JsonResponse({"detail": "超级管理员不限制菜单，无需配置"}, status=400)
+    import json as _json
+
+    try:
+        payload = _json.loads(request.body.decode("utf-8") or "{}")
+    except ValueError:
+        return JsonResponse({"detail": "请求体不是合法 JSON"}, status=400)
+    paths = payload.get("paths")
+    if not isinstance(paths, list) or any(not isinstance(x, str) or not x for x in paths):
+        return JsonResponse({"detail": "paths 必须是非空字符串数组"}, status=400)
+    cleaned = sorted({x.strip()[:64] for x in paths if x.strip()})
+    with transaction.atomic():
+        AdminRoleMenu.objects.filter(role=role).delete()
+        AdminRoleMenu.objects.bulk_create(
+            [AdminRoleMenu(role=role, menu_path=x) for x in cleaned]
+        )
+    return JsonResponse({"role": role, "paths": cleaned})
+
+
+def admin_accounts(request: HttpRequest) -> JsonResponse:
+    """GET：后台账号列表（不含密码哈希）。仅超级管理员。"""
+    forbidden = _require_super_admin(request)
+    if forbidden is not None:
+        return forbidden
+    rows = [
+        {
+            "id": u.id,
+            "username": u.username,
+            "nickname": u.nickname,
+            "role": u.role,
+            "roleName": u.get_role_display(),
+            "status": u.status,
+            "lastLoginAt": u.last_login_at.strftime("%Y-%m-%d %H:%M:%S") if u.last_login_at else "",
+        }
+        for u in AdminUser.objects.order_by("username")
+    ]
+    return JsonResponse(rows, safe=False)
+
+
+def admin_account_create(request: HttpRequest) -> JsonResponse:
+    """POST {username, password, nickname?, role}：创建账号。仅超级管理员。"""
+    if request.method != "POST":
+        return JsonResponse({"detail": "仅支持 POST"}, status=405)
+    forbidden = _require_super_admin(request)
+    if forbidden is not None:
+        return forbidden
+    import json as _json
+
+    from django.contrib.auth.hashers import make_password
+
+    try:
+        payload = _json.loads(request.body.decode("utf-8") or "{}")
+    except ValueError:
+        return JsonResponse({"detail": "请求体不是合法 JSON"}, status=400)
+    username = str(payload.get("username") or "").strip()
+    password = str(payload.get("password") or "")
+    role = str(payload.get("role") or AdminUser.ROLE_VIEWER)
+    if not username or len(password) < 6:
+        return JsonResponse({"detail": "用户名必填，密码长度至少 6 位"}, status=400)
+    if role not in dict(AdminUser.ROLE_CHOICES):
+        return JsonResponse({"detail": f"未知角色：{role}"}, status=400)
+    if AdminUser.objects.filter(username__iexact=username).exists():
+        return JsonResponse({"detail": f"账号已存在：{username}"}, status=409)
+    user = AdminUser.objects.create(
+        username=username,
+        nickname=str(payload.get("nickname") or "")[:64],
+        password_hash=make_password(password),
+        role=role,
+    )
+    return JsonResponse({"id": user.id, "username": user.username, "role": user.role}, status=201)
+
+
+def admin_account_update(request: HttpRequest, pk: int) -> JsonResponse:
+    """PATCH {nickname?, role?, status?, password?}：编辑账号（用户名不可改）。
+
+    ⚠ 不能把自己降级 / 停用 —— 否则最后一个超级管理员会把自己锁在门外。
+    """
+    if request.method != "PATCH":
+        return JsonResponse({"detail": "仅支持 PATCH"}, status=405)
+    forbidden = _require_super_admin(request)
+    if forbidden is not None:
+        return forbidden
+    import json as _json
+
+    from django.contrib.auth.hashers import make_password
+
+    user = AdminUser.objects.filter(pk=pk).first()
+    if user is None:
+        return JsonResponse({"detail": f"账号不存在：id={pk}"}, status=404)
+    try:
+        payload = _json.loads(request.body.decode("utf-8") or "{}")
+    except ValueError:
+        return JsonResponse({"detail": "请求体不是合法 JSON"}, status=400)
+
+    me = getattr(request, "admin_user", None)
+    if me is not None and me.id == user.id:
+        if payload.get("role") not in (None, user.role) or payload.get("status") not in (
+            None,
+            AdminUser.STATUS_ENABLED,
+        ):
+            return JsonResponse({"detail": "不能修改自己的角色或停用自己"}, status=400)
+
+    if "nickname" in payload:
+        user.nickname = str(payload.get("nickname") or "")[:64]
+    if "role" in payload:
+        role = str(payload.get("role") or "")
+        if role not in dict(AdminUser.ROLE_CHOICES):
+            return JsonResponse({"detail": f"未知角色：{role}"}, status=400)
+        user.role = role
+    if "status" in payload:
+        status = str(payload.get("status") or "")
+        if status not in (AdminUser.STATUS_ENABLED, AdminUser.STATUS_DISABLED):
+            return JsonResponse({"detail": f"未知状态：{status}"}, status=400)
+        user.status = status
+        if status == AdminUser.STATUS_DISABLED:
+            # 停用即踢下线：清掉全部令牌
+            user.tokens.all().delete()
+    if payload.get("password"):
+        password = str(payload["password"])
+        if len(password) < 6:
+            return JsonResponse({"detail": "密码长度至少 6 位"}, status=400)
+        user.password_hash = make_password(password)
+        user.tokens.all().delete()  # 改密后旧令牌全部失效
+    user.save()
+    return JsonResponse({"id": user.id, "role": user.role, "status": user.status})

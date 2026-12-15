@@ -48,6 +48,20 @@ class Command(BaseCommand):
         parser.add_argument("--list", action="store_true", help="只列出账号，不做任何改动")
 
     def handle(self, *args, **opts):
+        # 角色可见菜单兜底（v1.11.0）：某角色一行都没有时才补内置默认，
+        # 角色管理页保存过的配置绝不覆盖
+        from ...auth import ROLE_MENU_DEFAULTS
+        from ...models import AdminRoleMenu
+
+        for role, defaults in ROLE_MENU_DEFAULTS.items():
+            if role == AdminUser.ROLE_SUPER_ADMIN:
+                continue  # 超管不限制，无需配置
+            if not AdminRoleMenu.objects.filter(role=role).exists():
+                AdminRoleMenu.objects.bulk_create(
+                    [AdminRoleMenu(role=role, menu_path=x) for x in defaults]
+                )
+                self.stdout.write(f"已补角色默认菜单：{role}（{len(defaults)} 条）")
+
         if opts["list"]:
             for u in AdminUser.objects.order_by("username"):
                 self.stdout.write(

@@ -6,7 +6,7 @@
 import { computed } from 'vue';
 import { useRoute } from 'vue-router';
 import { useAppStore } from '@/stores/app';
-import { visibleMenuTree } from '@/router/menu';
+import { visibleMenuTree, visibleMenuTreeByMenus } from '@/router/menu';
 import { resolveIcon } from '@/utils/icons';
 import { useAuthStore } from '@/stores/auth';
 
@@ -14,8 +14,13 @@ const route = useRoute();
 const app = useAppStore();
 const auth = useAuthStore();
 
-/** v1.10.0：按登录角色过滤后的菜单（前端只管少展示，权限在后端中间件） */
-const menus = computed(() => visibleMenuTree(auth.role));
+/**
+ * v1.11.0：菜单过滤优先用后端下发的「角色可见菜单」（角色管理页可配）；
+ * 未下发（演示模式 / 旧会话）时回退到角色内置规则。
+ */
+const menus = computed(
+  () => visibleMenuTreeByMenus(auth.menus) ?? visibleMenuTree(auth.role)
+);
 
 const activePath = computed(() => route.path);
 

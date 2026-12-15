@@ -3508,3 +3508,147 @@ def admin_export_dashboard(request: HttpRequest) -> HttpResponse:
     fname = f"dashboard_{start_at:%Y%m%d%H}_{end_at:%Y%m%d%H}_{granularity}.csv"
     response["Content-Disposition"] = f"attachment; filename=\"{fname}\""
     return response
+
+
+# ══════════════════════════════════════════════════════════════
+#  批量确认 + CSV 导出（v1.11.0）
+# ══════════════════════════════════════════════════════════════
+
+
+@require_POST
+def admin_alarm_ack_batch(request: HttpRequest) -> JsonResponse:
+    """批量确认告警：{ids: [..], by?: "署名"}。
+
+    只处理存在且**未恢复**的条目（已恢复的跳过并计数），幂等可重放；
+    单条失败不回滚整批 —— 确认本身没有顺序依赖。
+    """
+    try:
+        payload = json.loads(request.body.decode("utf-8") or "{}")
+    except (ValueError, UnicodeDecodeError):
+        return json_err("请求体不是合法 JSON")
+    ids = payload.get("ids")
+    if not isinstance(ids, list) or not ids or len(ids) > 500:
+        return json_err("ids 必须是 1—500 的告警 id 数组")
+    by = str(payload.get("by") or "").strip()[:32] or "未署名"
+    acked = skipped_already = missing = 0
+    with transaction.atomic():
+        for pk in ids:
+            alarm = EnergyAlarm.objects.select_for_update().filter(pk=pk).first()
+            if alarm is None:
+                missing += 1
+                continue
+            if alarm.status == EnergyAlarm.STATUS_RESOLVED:
+                skipped_already += 1
+                continue
+            if alarm.status == EnergyAlarm.STATUS_ACKED:
+                skipped_already += 1
+                continue
+            alarm.status = EnergyAlarm.STATUS_ACKED
+            alarm.acked_by = by
+            alarm.acked_at = datetime.now()
+            alarm.save(update_fields=["status", "acked_by", "acked_at"])
+            acked += 1
+    return json_ok({"acked": acked, "skipped": skipped_already, "missing": missing})
+
+
+def _view_payload(view, request: HttpRequest, **overrides) -> dict:
+    """复用既有列表视图的过滤逻辑拿 JSON 数据：临时改写 GET 后调用。
+
+    这是导出端点与页面接口**同口径**的唯一办法 —— 过滤参数写两份
+    迟早漂移（本项目反复踩的「同一指标两个答案」）。
+    """
+    q = request.GET.copy()
+    for key, val in overrides.items():
+        q[key] = val
+    original = request.GET
+    request.GET = q
+    try:
+        res = view(request)
+    finally:
+        request.GET = original
+    return json.loads(res.content)
+
+
+def _csv_http(filename: str, header: list[str], rows: list[list]) -> HttpResponse:
+    buf = StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(header)
+    writer.writerows(rows)
+    res = HttpResponse(buf.getvalue().encode("utf-8-sig"), content_type="text/csv; charset=utf-8")
+    res["Content-Disposition"] = f'attachment; filename="{filename}"'
+    return res
+
+
+@require_GET
+def admin_export_usage(request: HttpRequest) -> HttpResponse:
+    """用量查询 / 计量页 CSV 导出 —— 与 /api/energy/range 同参数、同口径。
+
+    每个「期间」一行：车间 / 各线 / 焦点序列逐列展开，水 / 汽车间序列
+    （utility）有值时一并输出。空值输出空字符串（不补 0，与图表一致）。
+    """
+    data = _view_payload(usage_range, request)
+    labels: list = data.get("labels") or []
+    series: list = data.get("series") or []
+    utility: dict = data.get("utility") or {}
+    header = ["期间"]
+    for s in series:
+        header.append(f"{s.get('name', '')}({s.get('unit', '')})")
+    if utility.get("water") or utility.get("steam"):
+        header.extend(["车间用水(t)", "车间用汽(t)"])
+    rows = []
+    for idx, label in enumerate(labels):
+        row: list = [label]
+        for s in series:
+            vals = s.get("values") or []
+            v = vals[idx] if idx < len(vals) else None
+            row.append("" if v is None else v)
+        if utility.get("water") or utility.get("steam"):
+            for key in ("water", "steam"):
+                vals = utility.get(key) or []
+                v = vals[idx] if idx < len(vals) else None
+                row.append("" if v is None else v)
+        rows.append(row)
+    span = f"{request.GET.get('from', request.GET.get('date', ''))}_{request.GET.get('to', '')}".replace(" ", "").replace(":", "")
+    return _csv_http(f"usage_{span}.csv", header, rows)
+
+
+@require_GET
+def admin_export_readings(request: HttpRequest) -> HttpResponse:
+    """仪表原始读数 CSV 导出 —— 与 /api/admin/readings 同筛选，上限 10 万行。"""
+    data = _view_payload(admin_readings, request, pageSize="100000")
+    rows = []
+    for r in data.get("list") or []:
+        rows.append(
+            [
+                r.get("collectTime"), r.get("gateway"), r.get("meterName"), r.get("meter"),
+                r.get("lineName"), r.get("energyName"), r.get("reading"), r.get("unit"),
+                "成功" if r.get("ok") else "失败", r.get("error", ""),
+            ]
+        )
+    return _csv_http(
+        "readings.csv",
+        ["采集时间", "网关", "计量点", "编码", "产线", "能源", "累计读数", "单位", "状态", "错误"],
+        rows,
+    )
+
+
+@require_GET
+def admin_export_alarms(request: HttpRequest) -> HttpResponse:
+    """告警清单 CSV 导出 —— 与 /api/admin/alarms 同筛选（level/status）。"""
+    data = _view_payload(admin_alarms, request, pageSize="2000")
+    rows = []
+    for a in data.get("list") or []:
+        rows.append(
+            [
+                a.get("code"), a.get("categoryLabel"), a.get("level"), a.get("source"),
+                a.get("content"), a.get("value"), a.get("threshold"),
+                a.get("occurredAt"), a.get("lastAt"), a.get("repeat"),
+                a.get("status"), a.get("ackedBy"), a.get("ackedAt"), a.get("resolvedAt"),
+            ]
+        )
+    status = request.GET.get("status", "all")
+    return _csv_http(f"alarms_{status}.csv",
+        ["编号", "类别", "级别", "来源", "内容", "触发值", "阈值",
+         "首次发生", "最近发生", "次数", "状态", "确认人", "确认时间", "恢复时间"],
+        rows,
+    )

@@ -228,13 +228,43 @@ function exportCsv() {
   URL.revokeObjectURL(url);
   ElMessage.success('已导出当前页（读数为空的行是采集失败，不是 0）');
 }
+
+/** 导出全部（v1.11.0）：服务端同筛选导出，上限 10 万行，带登录令牌 */
+const exportingAll = ref(false);
+async function exportAllCsv() {
+  exportingAll.value = true;
+  try {
+    const token = localStorage.getItem('eep_token') ?? '';
+    const qs = new URLSearchParams({ from: range.value[0], to: range.value[1] });
+    if (gatewayId.value) qs.set('gateway', String(gatewayId.value));
+    if (meterId.value) qs.set('meter', String(meterId.value));
+    if (energy.value) qs.set('energy', energy.value);
+    if (onlyFail.value) qs.set('ok', '0');
+    const res = await fetch(`/api/admin/export/readings.csv?${qs}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error(`导出失败：HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `仪表读数_全部_${range.value[0].replace(/[^0-9]/g, '')}_${range.value[1].replace(/[^0-9]/g, '')}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success('已导出全部匹配读数（上限 10 万行）');
+  } catch (e) {
+    ElMessage.error((e as Error).message || '导出失败');
+  } finally {
+    exportingAll.value = false;
+  }
+}
 </script>
 
 <template>
   <div>
     <PageHeader>
       <template #actions>
-        <el-button type="primary" plain @click="notImplemented('导出全部读数')">
+        <el-button type="primary" plain :loading="exportingAll" @click="exportAllCsv">
           <el-icon><Download /></el-icon>&nbsp;导出全部
         </el-button>
       </template>

@@ -112,6 +112,17 @@ function page<T>(rows: T[], query: PageQuery): PageResult<T> {
    HTTP 客户端
    ══════════════════════════════════════════════════════════════ */
 
+/** 后台登录账号（v1.11.0，不含密码哈希） */
+export interface AdminAccount {
+  id: number;
+  username: string;
+  nickname: string;
+  role: string;
+  roleName: string;
+  status: string;
+  lastLoginAt: string;
+}
+
 export interface RequestOptions extends RequestInit {
   /** 查询参数，自动拼接 */
   params?: Record<string, string | number | boolean | undefined | null>;
@@ -568,7 +579,40 @@ export const adminApi = {
     });
   },
 
-  /* ── 系统管理（后端未实现，仍用演示数据）── */
+  /* ── 系统管理（v1.11.0：账号与角色菜单权限已接真实后端）── */
+  /** 后台登录账号列表（仅超级管理员可访问） */
+  async getAccounts(): Promise<AdminAccount[]> {
+    return request<AdminAccount[]>('/api/admin/auth/accounts');
+  },
+  async createAccount(payload: {
+    username: string;
+    password: string;
+    nickname?: string;
+    role: string;
+  }): Promise<{ id: number; username: string; role: string }> {
+    return request('/api/admin/auth/accounts/create', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  },
+  /** 编辑账号：nickname / role / status / password（用户名不可改；改密与停用会踢下线） */
+  async updateAccount(
+    id: number,
+    payload: { nickname?: string; role?: string; status?: string; password?: string }
+  ): Promise<void> {
+    await request(`/api/admin/auth/accounts/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+  },
+  /** 全部角色的可见菜单路径（'*' = 不限制） */
+  async getRoleMenus(): Promise<Record<string, string[]>> {
+    return request<Record<string, string[]>>('/api/admin/auth/role-menus');
+  },
+  async saveRoleMenus(role: string, paths: string[]): Promise<void> {
+    await request(`/api/admin/auth/role-menus/${role}`, {
+      method: 'PUT',
+      body: JSON.stringify({ paths })
+    });
+  },
+  /** 兼容旧调用（菜单管理页仍为演示数据） */
   async getUsers(query: PageQuery = { page: 1, pageSize: 10 }): Promise<PageResult<SysUser>> {
     if (!useApi('admin.users')) return delay(page(mockUsers(), query));
     return request<PageResult<SysUser>>('/api/admin/users', { params: query as Record<string, string> });
@@ -1103,6 +1147,13 @@ export const adminApi = {
   async ackAlarm(id: number): Promise<void> {
     if (!useApi('admin.alarms')) return delay(undefined, 260);
     await request(`/api/admin/alarms/${id}/ack`, { method: 'POST' });
+  },
+  /** 批量确认（v1.11.0）：返回 {acked, skipped, missing} */
+  async ackAlarmsBatch(ids: number[], by?: string): Promise<{ acked: number; skipped: number; missing: number }> {
+    return request('/api/admin/alarms/ack-batch', {
+      method: 'POST',
+      body: JSON.stringify({ ids, by })
+    });
   },
 
   /* ── 日志 ── */
@@ -1742,6 +1793,8 @@ export interface LoginResult {
     avatarText: string;
     /** 角色编码：super_admin / energy_admin 可写，viewer 只读（v1.10.0） */
     role?: string;
+    /** 角色可见菜单路径（v1.11.0，角色管理页可配置；'*' = 不限制） */
+    menus?: string[];
   };
 }
 

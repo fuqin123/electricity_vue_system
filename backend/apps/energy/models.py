@@ -2013,3 +2013,24 @@ class AdminToken(models.Model):
         db_table = "admin_token"
         verbose_name = "后台登录令牌"
         verbose_name_plural = "后台登录令牌"
+
+
+class AdminRoleMenu(models.Model):
+    """角色可见菜单（v1.11.0）—— 角色管理页「权限分配」的存储层。
+
+    · `role` 固定三档（AdminUser.ROLE_CHOICES），`menu_path` 是 admin 前端
+      menuTree 的路径（分组路径 + 叶子路径都存，分组路径用于整组可见性）；
+    · 某角色**一行都没有** = 尚未配置，前端按内置默认兜底；
+    · `super_admin` 恒为 `['*']`（不限制），角色管理页对它只读。
+    """
+
+    role = models.CharField("角色", max_length=16, choices=AdminUser.ROLE_CHOICES)
+    menu_path = models.CharField("菜单路径", max_length=64)
+
+    class Meta:
+        db_table = "admin_role_menu"
+        constraints = [
+            models.UniqueConstraint(fields=["role", "menu_path"], name="uniq_role_menu"),
+        ]
+        verbose_name = "角色可见菜单"
+        verbose_name_plural = "角色可见菜单"

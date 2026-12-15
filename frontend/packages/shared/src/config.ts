@@ -156,9 +156,9 @@ export const dataConfig = {
    *                          alarms（告警引擎 + 告警表，v1.5.4）
    */
   mockOnly: [
-    // 'auth' 已接真实登录（v1.10.0）：POST /api/auth/login
-    'admin.users',
-    'admin.roles',
+    // 'auth' 已接真实登录（v1.10.0）；'admin.users' / 'admin.roles' 已接真实
+    // 账号与角色菜单权限（v1.11.0）
+
     'admin.menus',
     'admin.dicts',
     'admin.logs.operation',

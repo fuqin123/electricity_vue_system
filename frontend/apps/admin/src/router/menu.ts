@@ -108,6 +108,8 @@ export const menuTree: MenuNode[] = [
     icon: 'Setting',
     roles: ['super_admin', 'energy_admin'],
     children: [
+      // 后台登录账号（登录主体）仅超管可见；「用户管理」是通知联系人（飞书 @），能源管理员也可维护
+      { path: '/system/accounts', title: '后台账号', icon: 'UserFilled', roles: ['super_admin'] },
       { path: '/system/user', title: '用户管理', icon: 'User' },
       { path: '/system/role', title: '角色管理', icon: 'UserFilled' },
       { path: '/system/menu', title: '菜单管理', icon: 'Menu' },
@@ -120,6 +122,65 @@ export const menuTree: MenuNode[] = [
 
 /** 扁平化菜单（用于按 path 查标题） */
 export const flatMenu: MenuNode[] = menuTree.flatMap((m) => [m, ...(m.children ?? [])]);
+
+/**
+ * v1.11.0：按后端下发的「角色可见菜单路径」判定。
+ * `'*'` = 不限制；分组路径在清单里 = 整组可见；叶子路径在清单里 = 该项可见。
+ * menus 为空数组 = 后端未下发（如演示模式），回退到角色内置 roles 规则。
+ */
+function pathAllowed(path: string, menus: string[] | undefined): boolean | undefined {
+  if (!menus?.length) return undefined; // 未下发 → 交给调用方兜底
+  if (menus.includes('*')) return true;
+  if (menus.includes(path)) return true;
+  // 分组：任何子路径可见即整组可见（如 menus 有 /energy/usage 时 /energy 可见）
+  return menus.some((m) => m.startsWith(path === '/' ? m : `${path}/`));
+}
+
+/** 某个菜单节点对「下发菜单清单」是否可见；未下发时返回 undefined（调用方兜底） */
+export function nodeVisibleByMenus(
+  node: MenuNode,
+  menus: string[] | undefined
+): boolean | undefined {
+  const self = pathAllowed(node.path, menus);
+  if (!node.children) return self;
+  const childVisible = node.children.some((c) => {
+    const v = nodeVisibleByMenus(c, menus);
+    return v === undefined ? undefined : v;
+  });
+  if (self === true || childVisible === true) return true;
+  if (self === false || childVisible === false) return false;
+  return undefined;
+}
+
+/** 按下发清单过滤菜单树；未下发时返回 undefined（调用方按角色兜底） */
+export function visibleMenuTreeByMenus(
+  menus: string[] | undefined
+): MenuNode[] | undefined {
+  if (!menus?.length) return undefined;
+  if (menus.includes('*')) return menuTree;
+  const out: MenuNode[] = [];
+  for (const node of menuTree) {
+    const selfOk = pathAllowed(node.path, menus);
+    if (!node.children) {
+      if (selfOk) out.push(node);
+      continue;
+    }
+    const children = node.children.filter((c) => pathAllowed(c.path, menus));
+    if (selfOk && !children.length && !node.children.some((c) => pathAllowed(c.path, menus))) {
+      // 分组自身在清单里但子项全被剔除 → 仍显示分组但无子项没有意义，跳过
+      continue;
+    }
+    if (children.length) out.push({ ...node, children });
+  }
+  return out;
+}
+
+/** 路由级兜底：直接敲 URL 时按下发清单拦截；未下发返回 undefined（调用方兜底） */
+export function canAccessByMenus(path: string, menus: string[] | undefined): boolean | undefined {
+  const node = flatMenu.find((n) => n.path === path);
+  if (!node) return true;
+  return nodeVisibleByMenus(node, menus);
+}
 
 /** 某个菜单节点对指定角色是否可见（roles 空 = 不限制） */
 export function nodeVisible(node: MenuNode, role: string | undefined): boolean {

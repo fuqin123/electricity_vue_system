@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * LineListView —— 产线主数据
- * 维护产线编号、产品、额定产能与计量点位绑定关系（大屏与后台共用同一主数据）。
+ * 维护产线编号、产品、额定产能（大屏与后台共用同一主数据）。
+ * 计量点绑定在「能源配置管理 → 能源计量绑定 / 产量计量绑定」维护，本页不重复提供。
  */
 import { computed, ref } from 'vue';
 import { adminApi, int } from '@eep/shared';
@@ -28,8 +29,6 @@ const columns: TableColumn[] = [
   { prop: 'product', label: '当前产品', minWidth: 160 },
   { prop: 'rated', label: '额定产能（瓶/时）', width: 160, mono: true, formatter: (r) => int(r.rated) },
   { prop: 'workshop', label: '所属车间', width: 140 },
-  { prop: 'meterNo', label: '电表编号', width: 150 },
-  { prop: 'counterNo', label: '计数器编号', width: 150 },
   { prop: 'status', label: '状态', width: 100, slot: 'col-status' },
   { prop: 'commissionedAt', label: '投产日期', width: 130 }
 ];
@@ -40,21 +39,25 @@ const STATUS_MAP: Record<string, { text: string; type: 'success' | 'info' | 'war
   maintenance: { text: '维护中', type: 'warning' }
 };
 
-function exportCsv() {
-  notImplemented('导出产线主数据', '建议后端实现 GET /api/admin/lines/export?format=xlsx');
-}
 </script>
 
 <template>
   <div>
     <PageHeader>
       <template #actions>
-        <el-button @click="exportCsv"><el-icon><Download /></el-icon>&nbsp;导出</el-button>
         <el-button type="primary" @click="notImplemented('新增产线')">
           <el-icon><Plus /></el-icon>&nbsp;新增产线
         </el-button>
       </template>
     </PageHeader>
+
+    <el-alert
+      class="mb-16"
+      type="info"
+      :closable="false"
+      show-icon
+      title="计量点与产线的绑定在「能源配置管理 → 能源计量绑定 / 产量计量绑定」维护，本页不再重复提供。"
+    />
 
     <TablePage :columns="columns" :fetch="adminApi.getLines" :extra-query="extraQuery" keyword-placeholder="产线编号 / 名称 / 产品" :op-width="130">
       <template #filters>
@@ -73,7 +76,6 @@ function exportCsv() {
 
       <template #op="{ row }">
         <el-button link type="primary" @click="notImplemented(`编辑产线 ${row.code}`)">编辑</el-button>
-        <el-button link type="primary" @click="notImplemented(`绑定计量点位 ${row.code}`)">绑定点位</el-button>
       </template>
     </TablePage>
   </div>

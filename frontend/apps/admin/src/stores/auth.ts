@@ -9,6 +9,8 @@ interface UserInfo {
   avatarText: string;
   /** 角色编码：super_admin / energy_admin 可写，viewer 只读（v1.10.0） */
   role?: string;
+  /** 角色可见菜单路径（v1.11.0 角色管理页可配；'*' = 不限制） */
+  menus?: string[];
 }
 
 const USER_KEY = 'eep_user';
@@ -32,6 +34,10 @@ export const useAuthStore = defineStore('auth', () => {
   const displayName = computed(() => user.value?.nickname ?? user.value?.username ?? '未登录');
   /** 角色编码；菜单过滤与页面可见性据此判定（v1.10.0） */
   const role = computed(() => user.value?.role ?? '');
+  /** 角色可见菜单路径（后端下发，v1.11.0）；'*' = 不限制；空 = 用角色内置默认 */
+  const menus = computed(() => user.value?.menus ?? []);
+  /** 是否超级管理员（账号 / 权限管理仅超管可用，后端同样校验） */
+  const isSuperAdmin = computed(() => role.value === 'super_admin');
 
   async function login(payload: LoginPayload): Promise<void> {
     loading.value = true;
@@ -57,5 +63,5 @@ export const useAuthStore = defineStore('auth', () => {
     }
   }
 
-  return { token, user, loading, isLoggedIn, displayName, role, login, logout };
+  return { token, user, loading, isLoggedIn, displayName, role, menus, isSuperAdmin, login, logout };
 });

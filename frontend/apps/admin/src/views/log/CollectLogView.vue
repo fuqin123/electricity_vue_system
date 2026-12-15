@@ -48,8 +48,8 @@ const RESULT_MAP: Record<string, { text: string; type: 'success' | 'warning' | '
       :closable="false"
       show-icon
       class="mb-16"
-      title="日志留存策略"
-      description="采集日志按天分表并保留 90 天，超过保留期的记录自动归档到冷表。本地文件日志同样按大小滚动，至少保留 30 天。"
+      title="读数保留窗口"
+      :description="`原始读数按 collect.readings_retention_days 配置保留（默认 180 天），到期由 purge_readings 命令清理；本页采集轮次日志不在该清理范围内。`"
     />
 
     <TablePage

@@ -31,6 +31,8 @@ const props = withDefaults(
     /** 表格最大高度，超出滚动 */
     maxHeight?: number | string;
     rowKey?: string;
+    /** 显示行选择列（批量操作用，v1.11.0）；配合 @selection-change 使用 */
+    selectable?: boolean;
   }>(),
   {
     keywordPlaceholder: '输入关键词检索',
@@ -39,6 +41,10 @@ const props = withDefaults(
     rowKey: 'id'
   }
 );
+
+const emit = defineEmits<{
+  (e: 'selection-change', rows: T[]): void;
+}>();
 
 const loading = ref(false);
 const rows = shallowRef<T[]>([]) as { value: T[] };
@@ -127,7 +133,15 @@ defineExpose({ reload, load });
     </div>
 
     <!-- 数据表 -->
-    <el-table v-loading="loading" :data="rows" :row-key="rowKey" :max-height="maxHeight" size="default">
+    <el-table
+      v-loading="loading"
+      :data="rows"
+      :row-key="rowKey"
+      :max-height="maxHeight"
+      size="default"
+      @selection-change="(rs: T[]) => emit('selection-change', rs)"
+    >
+      <el-table-column v-if="selectable" type="selection" width="42" />
       <template v-for="col in columns" :key="col.prop">
         <el-table-column
           :prop="col.prop"

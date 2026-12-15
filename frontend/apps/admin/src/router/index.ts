@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory, type RouteRecordRaw } from 'vue-router';
 import { TOKEN_KEY, USER_KEY } from '@eep/shared';
-import { canAccess } from './menu';
+import { canAccess, canAccessByMenus } from './menu';
 import { ElMessage } from 'element-plus';
 import AdminLayout from '@/layout/AdminLayout.vue';
 
@@ -210,6 +210,12 @@ const routes: RouteRecordRaw[] = [
 
       /* ── 系统管理 ── */
       {
+        path: 'system/accounts',
+        name: 'system-accounts',
+        component: () => import('@/views/system/AccountView.vue'),
+        meta: { title: '后台账号', desc: '登录账号与角色分配（仅超级管理员）' }
+      },
+      {
         path: 'system/user',
         name: 'system-user',
         component: () => import('@/views/system/UserView.vue'),
@@ -273,13 +279,18 @@ router.beforeEach((to) => {
   const token = localStorage.getItem(TOKEN_KEY);
   if (!token) return { name: 'login', query: { redirect: to.fullPath } };
   let role: string | undefined;
+  let menus: string[] | undefined;
   try {
     const raw = localStorage.getItem(USER_KEY);
-    role = raw ? (JSON.parse(raw) as { role?: string }).role : undefined;
+    const info = raw ? (JSON.parse(raw) as { role?: string; menus?: string[] }) : undefined;
+    role = info?.role;
+    menus = info?.menus;
   } catch {
     role = undefined;
   }
-  if (!canAccess(to.path, role)) {
+  // v1.11.0：优先按后端下发的菜单清单拦；未下发时回退角色内置规则
+  const allowed = menus?.length ? canAccessByMenus(to.path, menus) : canAccess(to.path, role);
+  if (allowed === false) {
     ElMessage.warning('当前账号无权访问该页面');
     return { path: '/dashboard' };
   }

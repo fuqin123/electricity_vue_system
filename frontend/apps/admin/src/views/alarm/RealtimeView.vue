@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * RealtimeView —— 实时告警
- * 只展示「未处理」告警，支持批量确认。确认动作会写入操作审计日志。
+ * 只展示「未处理」告警，支持单条与批量确认（v1.11.0）、告警清单 CSV 导出。
+ * 确认只写 acked_by / acked_at —— 操作审计日志尚未实现，不假装写了。
  */
 import { computed, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
@@ -10,9 +11,12 @@ import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
 import AlarmLevelTag from '@/components/AlarmLevelTag.vue';
-import { notImplemented } from '@/utils/pending';
 
 const level = ref('');
+const tableRef = ref<InstanceType<typeof TablePage> | null>(null);
+const selected = ref<AlarmRecord[]>([]);
+const acking = ref(false);
+const exporting = ref(false);
 
 const extraQuery = computed(() => ({ status: 'active', ...(level.value ? { level: level.value } : {}) }));
 
@@ -35,28 +39,89 @@ async function ack(row: AlarmRecord) {
   await adminApi.ackAlarm(row.id);
   ElMessage.success('已确认，该告警不再出现在未处理列表'); // 审计日志尚未实现，不谎称写了
 }
+
+/** 批量确认（v1.11.0）：勾选多条一次提交；后端幂等，已确认 / 已恢复的自动跳过 */
+async function ackBatch() {
+  if (!selected.value.length) {
+    ElMessage.warning('请先勾选要确认的告警');
+    return;
+  }
+  try {
+    await ElMessageBox.confirm(`批量确认选中的 ${selected.value.length} 条告警？`, '批量确认', {
+      type: 'warning'
+    });
+  } catch {
+    return;
+  }
+  acking.value = true;
+  try {
+    const res = await adminApi.ackAlarmsBatch(selected.value.map((r) => r.id));
+    ElMessage.success(`已确认 ${res.acked} 条${res.missing ? `，${res.missing} 条已不存在` : ''}`);
+    selected.value = [];
+    tableRef.value?.reload();
+  } catch (e) {
+    ElMessage.error((e as Error).message || '批量确认失败');
+  } finally {
+    acking.value = false;
+  }
+}
+
+/** 导出当前筛选下的告警清单 CSV（与列表同筛选，v1.11.0） */
+async function exportCsv() {
+  exporting.value = true;
+  try {
+    const token = localStorage.getItem('eep_token') ?? '';
+    const qs = new URLSearchParams({ status: 'active' });
+    if (level.value) qs.set('level', level.value);
+    const res = await fetch(`/api/admin/export/alarms.csv?${qs}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (!res.ok) throw new Error(`导出失败：HTTP ${res.status}`);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `实时告警_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+    ElMessage.success('已导出 CSV');
+  } catch (e) {
+    ElMessage.error((e as Error).message || '导出失败');
+  } finally {
+    exporting.value = false;
+  }
+}
 </script>
 
 <template>
   <div>
     <PageHeader>
       <template #actions>
-        <el-button @click="notImplemented('批量确认')">
-          <el-icon><Select /></el-icon>&nbsp;批量确认
+        <el-button
+          type="primary"
+          plain
+          :disabled="!selected.length"
+          :loading="acking"
+          @click="ackBatch"
+        >
+          <el-icon><Select /></el-icon>&nbsp;批量确认{{ selected.length ? `（${selected.length}）` : '' }}
         </el-button>
-        <el-button type="primary" plain @click="notImplemented('导出告警清单')">
+        <el-button plain :loading="exporting" @click="exportCsv">
           <el-icon><Download /></el-icon>&nbsp;导出
         </el-button>
       </template>
     </PageHeader>
 
     <TablePage
+      ref="tableRef"
       :columns="columns"
       :fetch="adminApi.getAlarms"
       :extra-query="extraQuery"
       keyword-placeholder="告警编号 / 来源 / 内容"
       :op-width="120"
-      row-key="code"
+      row-key="id"
+      selectable
+      @selection-change="(rows: AlarmRecord[]) => (selected = rows)"
     >
       <template #filters>
         <el-select v-model="level" placeholder="全部级别" clearable style="width: 140px">
