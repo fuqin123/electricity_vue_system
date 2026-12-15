@@ -5082,18 +5082,36 @@ class PlcProductionTests(TestCase):
         # 最后一次回写：窗口 [8:00, 8:50] 现有槽之和 = 40；VD204 = 本次 10 分钟差值 10
         self.assertEqual(write.call_args_list[-1].args[1:], (Decimal("40.000"), Decimal("10.000")))
 
-    def test_实时采集按10分钟节拍判断是否到期(self):
+    def test_实时采集按10分钟槽位对齐整分判断是否到期(self):
+        """v1.9.5：--if-due 按「本 10 分钟槽」判定，回写落在 :00/:10/:20… 整分上。
+
+        旧口径「距上次 ≥600 秒」会让节拍随循环相位漂移到 :07/:17/:27；
+        槽位判定下：同槽内的下一个刻度不再重复采，跨槽的第一个刻度触发。
+        """
         cmd = collect_production_realtime.Command()
-        now = datetime(2026, 11, 20, 10, 10, 0)
-        self.device.last_realtime_at = now
+        wrote = datetime(2026, 11, 20, 10, 10, 0)
+        self.device.last_realtime_at = wrote
         self.device.save(update_fields=["last_realtime_at"])
+
+        # 同槽（10:10 槽）内，无论过了几分钟都不重复采
+        self.assertEqual(cmd._due_devices([self.device], now=datetime(2026, 11, 20, 10, 11, 0)), [])
+        self.assertEqual(cmd._due_devices([self.device], now=datetime(2026, 11, 20, 10, 19, 59)), [])
+        # 跨槽后的第一个刻度（10:20 整分）触发
         self.assertEqual(
-            cmd._due_devices([self.device], now=now + timedelta(minutes=5)), []
-        )
-        self.assertEqual(
-            cmd._due_devices([self.device], now=now + timedelta(minutes=10)),
+            cmd._due_devices([self.device], now=datetime(2026, 11, 20, 10, 20, 0)),
             [self.device],
         )
+        # 容器 10:07 才首采、10:10 起新槽 → 10:10 触发（旧口径要等到 10:17，这正是漂移的根源）
+        self.device.last_realtime_at = datetime(2026, 11, 20, 10, 7, 0)
+        self.device.save(update_fields=["last_realtime_at"])
+        self.assertEqual(
+            cmd._due_devices([self.device], now=datetime(2026, 11, 20, 10, 10, 0)),
+            [self.device],
+        )
+        # 从没采过的设备任何时候都到期
+        self.device.last_realtime_at = None
+        self.device.save(update_fields=["last_realtime_at"])
+        self.assertEqual(cmd._due_devices([self.device], now=wrote), [self.device])
 
     def test_种子命令为容量补齐默认标准入数15(self):
         call_command("seed_product_codes", stdout=StringIO())

@@ -53,7 +53,9 @@ HOURLY_CASES_DB = 1
 HOURLY_CASES_OFFSET = 200
 REALTIME_CASES_OFFSET = 204
 
-#: 产量实时采集节拍（秒）
+#: 产量实时采集节拍（秒）。v1.9.5 起判定不再按「距上次 ≥ 本值」，而是按
+#: 「本 10 分钟槽是否已采」（见 collect_production_realtime._due_devices），
+#: 槽位对齐 :00/:10/:20… 整分；本常量保留作节拍口径说明。
 REALTIME_INTERVAL_SECONDS = 600
 
 #: 库内数据类型 → struct 解码格式（S7 为大端）

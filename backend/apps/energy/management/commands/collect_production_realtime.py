@@ -2,7 +2,7 @@
 
 用法：
     python manage.py collect_production_realtime                # 按设备 mode 采集
-    python manage.py collect_production_realtime --if-due       # 10 分钟内已采过跳过
+    python manage.py collect_production_realtime --if-due       # 本 10 分钟槽已采过跳过（对齐整分）
     python manage.py collect_production_realtime --simulate     # 强制模拟，无 PLC 联调
     python manage.py collect_production_realtime --device PLC-01
     python manage.py collect_production_realtime --status
@@ -34,7 +34,7 @@ class Command(BaseCommand):
         parser.add_argument(
             "--if-due",
             action="store_true",
-            help=f"距上次实时采集不足 {plc.REALTIME_INTERVAL_SECONDS} 秒的设备跳过",
+            help="本 10 分钟槽（对齐 :00/:10/:20… 整分）已采集过的设备跳过",
         )
 
     def handle(self, *args, **opts):
@@ -78,17 +78,25 @@ class Command(BaseCommand):
         )
 
     def _due_devices(self, devices: list[PlcDevice], now: datetime | None = None) -> list[PlcDevice]:
-        """距上次实时采集超过 10 分钟的设备才采。"""
+        """本 10 分钟槽（对齐整分）还没采过的设备才采（v1.9.5）。
+
+        旧口径「距上次 ≥600 秒」会让节拍随容器启动相位漂移：采集循环每 5 分钟
+        一轮（:00/:05/:10…），600 秒间隔下写回实际落在 :07、:17、:27… 上，
+        VD200 的整分回写要求（:10、:20、:30…）就落空了。
+
+        新口径按**槽位**判定：floor(now, 10 分) 这一槽还没写过（
+        `last_realtime_at < 槽起点`）就采，写完即跳过 —— 循环节拍本身已对齐
+        5 分钟刻度，于是每槽的第一个刻度（正好是整分）触发回写。
+        错过整槽（容器重启等）也不会永久跳过：下一槽照常触发，缺的那段
+        差值并入下一槽（telescoping 保证总量不丢）。
+        """
         now = now or datetime.now()
+        slot = now.replace(minute=(now.minute // 10) * 10, second=0, microsecond=0)
         due: list[PlcDevice] = []
         for device in devices:
             if not device.points.filter(enabled=True).exists():
                 continue
-            if device.last_realtime_at is None:
-                due.append(device)
-                continue
-            elapsed = (now - device.last_realtime_at).total_seconds()
-            if elapsed >= plc.REALTIME_INTERVAL_SECONDS:
+            if device.last_realtime_at is None or device.last_realtime_at < slot:
                 due.append(device)
         return due
 
