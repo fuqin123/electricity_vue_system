@@ -754,8 +754,9 @@ export interface VarietyCodeRow {
   id: number;
   code: number;
   name: string;
-  /** 线别 id；null = 全线通用（v1.13.0） */
-  lineId: number | null;
+  /** 绑定线别 id 集合；空数组 = 全线通用（v1.13.1 多线别） */
+  lineIds: number[];
+  /** 绑定线别名（顿号连接）；空 = 全线通用 */
   lineName: string;
   sort: number;
   enabled: boolean;
@@ -767,7 +768,7 @@ export interface CapacityCodeRow {
   capacityMl: number;
   /** 标箱换算分母；为空表示该容量暂不计算标箱 */
   standardInCount: number | null;
-  lineId: number | null;
+  lineIds: number[];
   lineName: string;
   sort: number;
   enabled: boolean;
@@ -777,7 +778,7 @@ export interface InCountCodeRow {
   id: number;
   code: number;
   inCount: number;
-  lineId: number | null;
+  lineIds: number[];
   lineName: string;
   sort: number;
   enabled: boolean;

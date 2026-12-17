@@ -25,9 +25,9 @@ const data = ref<ProductCodesResult>({ varieties: [], capacities: [], inCounts: 
 const lines = ref<LineMaster[]>([]);
 
 /**
- * v1.13.0：线别筛选与维度。'' = 全部；'global' = 仅全线通用行；
- * 其余值为产线 id 字符串。不同产线的 PLC 读到相同编码可映射不同行，
- * 解析规则：线别专属行优先，回退全线通用行。
+ * v1.13.1：线别筛选与多线别绑定。'' = 全部；'global' = 仅全线通用行；
+ * 其余值为产线 id 字符串（筛选该线绑定的行）。一行可绑定多条产线；
+ * PLC 解析：绑定该线的行优先，回退全线通用行（未绑定任何线的行）。
  */
 const lineFilter = ref<Record<Kind, string>>({ variety: '', capacity: '', inCount: '' });
 
@@ -40,19 +40,19 @@ const dialog = reactive({
   standardInCount: null as number | null,
   inCount: 24,
   sort: 0,
-  lineId: null as number | null
+  lineIds: [] as number[]
 });
 
-function matchesLine(lineId: number | null): boolean {
+function matchesLine(lineIds: number[] | undefined): boolean {
   const f = lineFilter.value[kind.value];
   if (f === '' || f === undefined) return true;
-  if (f === 'global') return lineId === null;
-  return String(lineId ?? '') === f;
+  if (f === 'global') return !lineIds?.length;
+  return Boolean(lineIds?.includes(Number(f)));
 }
 
-const filteredVarieties = computed(() => data.value.varieties.filter((r) => matchesLine(r.lineId)));
-const filteredCapacities = computed(() => data.value.capacities.filter((r) => matchesLine(r.lineId)));
-const filteredInCounts = computed(() => data.value.inCounts.filter((r) => matchesLine(r.lineId)));
+const filteredVarieties = computed(() => data.value.varieties.filter((r) => matchesLine(r.lineIds)));
+const filteredCapacities = computed(() => data.value.capacities.filter((r) => matchesLine(r.lineIds)));
+const filteredInCounts = computed(() => data.value.inCounts.filter((r) => matchesLine(r.lineIds)));
 
 async function load() {
   loading.value = true;
@@ -68,6 +68,7 @@ async function load() {
 }
 
 function openAdd() {
+  const f = lineFilter.value[kind.value];
   Object.assign(dialog, {
     visible: true,
     editingId: null,
@@ -77,9 +78,7 @@ function openAdd() {
     standardInCount: null,
     inCount: 24,
     sort: 0,
-    lineId: lineFilter.value[kind.value] && lineFilter.value[kind.value] !== 'global'
-      ? Number(lineFilter.value[kind.value])
-      : null
+    lineIds: f && f !== 'global' && f !== '' ? [Number(f)] : []
   });
 }
 
@@ -94,14 +93,14 @@ function openEdit(row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow) {
     standardInCount: (anyRow.standardInCount as number | null | undefined) ?? null,
     inCount: Number(anyRow.inCount ?? 24),
     sort: row.sort,
-    lineId: (anyRow.lineId as number | null | undefined) ?? null
+    lineIds: (anyRow.lineIds as number[] | undefined) ?? []
   });
 }
 
 async function save() {
   saving.value = true;
   try {
-    const base = { code: dialog.code, sort: dialog.sort, lineId: dialog.lineId };
+    const base = { code: dialog.code, sort: dialog.sort, lineIds: dialog.lineIds };
     if (kind.value === 'variety') {
       const payload = { ...base, name: dialog.name.trim() };
       if (!payload.name) {
@@ -269,9 +268,8 @@ onMounted(load);
       width="460px"
     >
       <el-form label-width="110px">
-        <el-form-item label="线别">
-          <el-select v-model="dialog.lineId" style="width: 100%">
-            <el-option label="全线通用" :value="null" />
+        <el-form-item label="绑定线别">
+          <el-select v-model="dialog.lineIds" multiple collapse-tags style="width: 100%" placeholder="不选 = 全线通用">
             <el-option v-for="l in lines" :key="l.id" :label="l.name" :value="l.id" />
           </el-select>
         </el-form-item>

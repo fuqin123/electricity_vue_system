@@ -1905,9 +1905,12 @@ class VarietyCode(models.Model):
 
     code = models.PositiveSmallIntegerField("编码", db_index=True)
     name = models.CharField("品相名称", max_length=64)
-    line = models.ForeignKey(
-        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
-        related_name="+", verbose_name="线别（空 = 全线通用）",
+    # v1.13.1：绑定**多个**线别（多对多）；空 = 全线通用。
+    # 解析规则：绑定了该线的行优先，回退全线通用行；同码在不同线别可映射不同。
+    # ⚠ 同码行之间的线别重叠（含双全局行）由接口层判重拦截（M2M 中间表无法建
+    #   数据库级唯一约束）。
+    lines = models.ManyToManyField(
+        ProductionLine, blank=True, related_name="+", verbose_name="绑定线别（空 = 全线通用）"
     )
     sort = models.PositiveSmallIntegerField("排序", default=0)
     enabled = models.BooleanField("启用", default=True)
@@ -1918,10 +1921,6 @@ class VarietyCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "品相编码"
         verbose_name_plural = "品相编码"
-        constraints = [
-            # ⚠ MySQL 唯一索引对 NULL 不去重：通用行（line 空）的同码重复由接口校验拦截
-            models.UniqueConstraint(fields=["line", "code"], name="uniq_variety_line_code"),
-        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.name}"
@@ -1932,9 +1931,8 @@ class CapacityCode(models.Model):
 
     code = models.PositiveSmallIntegerField("编码", db_index=True)
     capacity_ml = models.PositiveIntegerField("容量 ml")
-    line = models.ForeignKey(
-        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
-        related_name="+", verbose_name="线别（空 = 全线通用）",
+    lines = models.ManyToManyField(
+        ProductionLine, blank=True, related_name="+", verbose_name="绑定线别（空 = 全线通用）"
     )
     standard_in_count = models.PositiveSmallIntegerField(
         "标准入数", null=True, blank=True,
@@ -1949,9 +1947,6 @@ class CapacityCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "容量编码"
         verbose_name_plural = "容量编码"
-        constraints = [
-            models.UniqueConstraint(fields=["line", "code"], name="uniq_capacity_line_code"),
-        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.capacity_ml}ml"
@@ -1962,9 +1957,8 @@ class InCountCode(models.Model):
 
     code = models.PositiveSmallIntegerField("编码", db_index=True)
     in_count = models.PositiveSmallIntegerField("入数（瓶/箱）")
-    line = models.ForeignKey(
-        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
-        related_name="+", verbose_name="线别（空 = 全线通用）",
+    lines = models.ManyToManyField(
+        ProductionLine, blank=True, related_name="+", verbose_name="绑定线别（空 = 全线通用）"
     )
     sort = models.PositiveSmallIntegerField("排序", default=0)
     enabled = models.BooleanField("启用", default=True)
@@ -1975,9 +1969,6 @@ class InCountCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "入数编码"
         verbose_name_plural = "入数编码"
-        constraints = [
-            models.UniqueConstraint(fields=["line", "code"], name="uniq_incount_line_code"),
-        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.in_count}"

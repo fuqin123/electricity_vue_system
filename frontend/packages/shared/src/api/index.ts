@@ -987,6 +987,8 @@ export const adminApi = {
       standardInCount?: number | null;
       inCount?: number;
       sort?: number;
+      /** 绑定线别 id 集合；空数组 = 全线通用（v1.13.1） */
+      lineIds?: number[];
     }
   ): Promise<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }> {
     return request<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }>(
@@ -1006,6 +1008,8 @@ export const adminApi = {
       inCount?: number;
       sort?: number;
       enabled?: boolean;
+      /** 绑定线别 id 集合；空数组 = 全线通用（v1.13.1） */
+      lineIds?: number[];
     }
   ): Promise<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }> {
     return request<{ row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow }>(

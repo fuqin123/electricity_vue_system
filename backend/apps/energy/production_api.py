@@ -747,10 +747,14 @@ def admin_prod_binding_device_points(request: HttpRequest, pk: int) -> JsonRespo
 
 
 def _line_bits(row) -> dict:
-    """线别序列化：line 为空 = 全线通用（v1.13.0）。"""
+    """线别序列化（v1.13.1 多线别）：lines 为空 = 全线通用。"""
+    ids = list(row.lines.values_list("id", flat=True))
+    names = list(row.lines.order_by("line_code").values_list("line_name", flat=True))
     return {
-        "lineId": row.line_id,
-        "lineName": row.line.line_name if row.line_id else "全线通用",
+        "lineIds": ids,
+        "lineName": "、".join(names) if names else "全线通用",
+        # 兼容 v1.13.0 单线别字段：绑定恰好一条线时给出，否则 null
+        "lineId": ids[0] if len(ids) == 1 else None,
     }
 
 
@@ -779,25 +783,41 @@ def _in_count_json(row: InCountCode) -> dict:
     }
 
 
-def _line_for(data: dict) -> ProductionLine | None:
-    """body.lineId：空 / null = 全线通用；给产线 id 或编码则解析。"""
-    raw = data.get("lineId")
-    if raw in (None, "", 0):
-        return None
-    line = ProductionLine.objects.filter(pk=raw).first() or ProductionLine.objects.filter(
-        line_code__iexact=str(raw)
-    ).first()
-    if line is None:
-        raise ValueError(f"线别不存在：{raw}")
-    return line
+def _lines_for(data: dict) -> set[int]:
+    """body.lineIds：多线别绑定（v1.13.1）。空 / 缺省 = 全线通用（空集）。
+
+    兼容 v1.13.0 单值 lineId：给单值时按单元素集合处理。
+    """
+    ids = data.get("lineIds")
+    if ids is None:
+        ids = data.get("lineId")
+    if ids in (None, "", 0):
+        return set()
+    if not isinstance(ids, list):
+        ids = [ids]
+    out: set[int] = set()
+    for raw in ids:
+        if raw in (None, "", 0):
+            continue
+        line = ProductionLine.objects.filter(pk=raw).first() or ProductionLine.objects.filter(
+            line_code__iexact=str(raw)
+        ).first()
+        if line is None:
+            raise ValueError(f"线别不存在：{raw}")
+        out.add(line.id)
+    return out
 
 
-def _dup_exists(model, code: int, line, exclude_pk: int | None = None) -> bool:
-    """同一「线别 × 编码」才判重：全线通用与线别专属可并存（专属优先）。"""
-    qs = model.objects.filter(code=code, line=line)
-    if exclude_pk is not None:
-        qs = qs.exclude(pk=exclude_pk)
-    return qs.exists()
+def _dup_exists(model, code: int, line_ids: set[int], exclude_pk: int | None = None) -> bool:
+    """「线别 × 编码」判重：新行绑定的任一线别已挂在同码的其他行上 → 重复；
+    两个全局行（都未绑定线别）同样重复。不同线别的同码可并存。"""
+    for row in model.objects.filter(code=code).exclude(pk=exclude_pk):
+        bound = set(row.lines.values_list("id", flat=True))
+        if not bound and not line_ids:
+            return True
+        if bound & line_ids:
+            return True
+    return False
 
 
 @require_GET
@@ -831,38 +851,40 @@ def admin_product_code_create(request: HttpRequest) -> JsonResponse:
         if kind == "variety":
             code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
             name = str(body.get("name") or "").strip()[:64]
-            line = _line_for(body)
+            line_ids = _lines_for(body)
             if not name:
                 raise ValueError("品相名称不能为空")
-            if _dup_exists(VarietyCode, code, line):
+            if _dup_exists(VarietyCode, code, line_ids):
                 return json_err(f"该线别下品相编码已存在：{code}", status=409)
             row = VarietyCode.objects.create(
-                code=code, name=name, line=line, sort=int(body.get("sort") or 0)
+                code=code, name=name, sort=int(body.get("sort") or 0)
             )
+            row.lines.set(line_ids)
             return json_ok({"row": _variety_json(row)})
         if kind == "capacity":
             code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
             ml = _int_field(body, "capacityMl", minimum=1, maximum=100000, label="容量 ml")
-            line = _line_for(body)
+            line_ids = _lines_for(body)
             std = body.get("standardInCount")
             std_value = None if std in (None, "") else _int_field(
                 body, "standardInCount", minimum=1, maximum=999, label="标准入数"
             )
-            if _dup_exists(CapacityCode, code, line):
+            if _dup_exists(CapacityCode, code, line_ids):
                 return json_err(f"该线别下容量编码已存在：{code}", status=409)
             row = CapacityCode.objects.create(
                 code=code, capacity_ml=ml, standard_in_count=std_value,
-                line=line, sort=int(body.get("sort") or 0),
+                sort=int(body.get("sort") or 0),
             )
+            row.lines.set(line_ids)
             return json_ok({"row": _capacity_json(row)})
         if kind == "inCount":
             code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
             in_count = _int_field(body, "inCount", minimum=1, maximum=999, label="入数")
-            line = _line_for(body)
-            if _dup_exists(InCountCode, code, line):
+            line_ids = _lines_for(body)
+            if _dup_exists(InCountCode, code, line_ids):
                 return json_err(f"该线别下入数编码已存在：{code}", status=409)
             row = InCountCode.objects.create(
-                code=code, in_count=in_count, line=line, sort=int(body.get("sort") or 0)
+                code=code, in_count=in_count, sort=int(body.get("sort") or 0)
             )
             return json_ok({"row": _in_count_json(row)})
     except ValueError as exc:
@@ -883,12 +905,15 @@ def admin_product_code_detail(request: HttpRequest, kind: str, pk: int) -> JsonR
         row.delete()
         return json_ok({"deleted": pk})
     body = _body(request)
+    # 线别（v1.13.1）：body 带 lineIds/lineId 时按新值替换，未带时沿用既有绑定
+    line_ids = (
+        _lines_for(body) if ("lineIds" in body or "lineId" in body)
+        else set(row.lines.values_list("id", flat=True))
+    )
     try:
         if kind == "variety":
             if "code" in body:
                 row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
-            if "lineId" in body:
-                row.line = _line_for(body)
             if "name" in body:
                 name = str(body.get("name") or "").strip()[:64]
                 if not name:
@@ -898,15 +923,14 @@ def admin_product_code_detail(request: HttpRequest, kind: str, pk: int) -> JsonR
                 row.sort = int(body.get("sort") or 0)
             if "enabled" in body:
                 row.enabled = bool(body.get("enabled"))
-            if _dup_exists(VarietyCode, row.code, row.line, exclude_pk=row.pk):
+            if _dup_exists(VarietyCode, row.code, line_ids, exclude_pk=row.pk):
                 return json_err(f"该线别下品相编码已存在：{row.code}", status=409)
+            row.lines.set(line_ids)
             row.save()
             return json_ok({"row": _variety_json(row)})
         if kind == "capacity":
             if "code" in body:
                 row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
-            if "lineId" in body:
-                row.line = _line_for(body)
             if "capacityMl" in body:
                 row.capacity_ml = _int_field(body, "capacityMl", minimum=1, maximum=100000, label="容量 ml")
             if "standardInCount" in body:
@@ -918,22 +942,22 @@ def admin_product_code_detail(request: HttpRequest, kind: str, pk: int) -> JsonR
                 row.sort = int(body.get("sort") or 0)
             if "enabled" in body:
                 row.enabled = bool(body.get("enabled"))
-            if _dup_exists(CapacityCode, row.code, row.line, exclude_pk=row.pk):
+            if _dup_exists(CapacityCode, row.code, line_ids, exclude_pk=row.pk):
                 return json_err(f"该线别下容量编码已存在：{row.code}", status=409)
+            row.lines.set(line_ids)
             row.save()
             return json_ok({"row": _capacity_json(row)})
         if "code" in body:
             row.code = _int_field(body, "code", minimum=0, maximum=99, label="编码")
-        if "lineId" in body:
-            row.line = _line_for(body)
         if "inCount" in body:
             row.in_count = _int_field(body, "inCount", minimum=1, maximum=999, label="入数")
         if "sort" in body:
             row.sort = int(body.get("sort") or 0)
         if "enabled" in body:
             row.enabled = bool(body.get("enabled"))
-        if _dup_exists(InCountCode, row.code, row.line, exclude_pk=row.pk):
+        if _dup_exists(InCountCode, row.code, line_ids, exclude_pk=row.pk):
             return json_err(f"该线别下入数编码已存在：{row.code}", status=409)
+        row.lines.set(line_ids)
         row.save()
         return json_ok({"row": _in_count_json(row)})
     except ValueError as exc:

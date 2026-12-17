@@ -259,17 +259,24 @@ def _round_cases(value: Decimal) -> Decimal:
 
 
 def _code_for_line(model, code: int, line_id: int | None):
-    """线别优先的编码映射解析（v1.13.0）：先查该线专属行，再回退全线通用行。
+    """线别优先的编码映射解析（v1.13.1 多线别版）：先查绑定该线的行，再回退全线通用行。
 
-    不同产线的 PLC 读到相同编码可能对应不同品相 / 容量 / 入数——映射行带
-    `line` 维度（空 = 全线通用）；`line_id` 为 None（点位未绑定产线）时只查通用行。
+    映射行的 `lines` 可绑定**多个**产线（空 = 全线通用）；不同产线的 PLC 读到
+    相同编码可对应不同映射。`line_id` 为 None（点位未绑定产线）时只查通用行。
     """
-    q = model.objects.filter(code=code, enabled=True)
-    if line_id is not None:
-        row = q.filter(line_id=line_id).first()
-        if row is not None:
+    candidates = list(model.objects.filter(code=code, enabled=True))
+    if line_id is None:
+        for row in candidates:
+            if not row.lines.exists():
+                return row
+        return None
+    for row in candidates:
+        if row.lines.filter(id=line_id).exists():
             return row
-    return q.filter(line__isnull=True).first()
+    for row in candidates:
+        if not row.lines.exists():
+            return row
+    return None
 
 
 def collect_device(
