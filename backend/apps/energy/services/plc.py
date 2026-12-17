@@ -258,6 +258,20 @@ def _round_cases(value: Decimal) -> Decimal:
     return value.quantize(Decimal("1"), rounding=ROUND_HALF_UP)
 
 
+def _code_for_line(model, code: int, line_id: int | None):
+    """线别优先的编码映射解析（v1.13.0）：先查该线专属行，再回退全线通用行。
+
+    不同产线的 PLC 读到相同编码可能对应不同品相 / 容量 / 入数——映射行带
+    `line` 维度（空 = 全线通用）；`line_id` 为 None（点位未绑定产线）时只查通用行。
+    """
+    q = model.objects.filter(code=code, enabled=True)
+    if line_id is not None:
+        row = q.filter(line_id=line_id).first()
+        if row is not None:
+            return row
+    return q.filter(line__isnull=True).first()
+
+
 def collect_device(
     device: PlcDevice,
     *,
@@ -362,15 +376,15 @@ def collect_device(
                 continue
             cases = Decimal(slot["case"])
             variety = (
-                VarietyCode.objects.filter(code=slot["variety"], enabled=True).first()
+                _code_for_line(VarietyCode, slot["variety"], line_id)
                 if slot["variety"] is not None else None
             )
             capacity = (
-                CapacityCode.objects.filter(code=slot["capacity"], enabled=True).first()
+                _code_for_line(CapacityCode, slot["capacity"], line_id)
                 if slot["capacity"] is not None else None
             )
             in_code = (
-                InCountCode.objects.filter(code=slot["in_count"], enabled=True).first()
+                _code_for_line(InCountCode, slot["in_count"], line_id)
                 if slot["in_count"] is not None else None
             )
             actual_in = in_code.in_count if in_code is not None else None
@@ -600,15 +614,15 @@ def collect_device_realtime(
             cases = Decimal(slot["cases"])
 
             variety = (
-                VarietyCode.objects.filter(code=slot["variety"], enabled=True).first()
+                _code_for_line(VarietyCode, slot["variety"], line_id)
                 if slot["variety"] is not None else None
             )
             capacity = (
-                CapacityCode.objects.filter(code=slot["capacity"], enabled=True).first()
+                _code_for_line(CapacityCode, slot["capacity"], line_id)
                 if slot["capacity"] is not None else None
             )
             in_code = (
-                InCountCode.objects.filter(code=slot["in_count"], enabled=True).first()
+                _code_for_line(InCountCode, slot["in_count"], line_id)
                 if slot["in_count"] is not None else None
             )
             actual_in = in_code.in_count if in_code is not None else None

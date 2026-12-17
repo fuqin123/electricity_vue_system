@@ -1897,10 +1897,18 @@ class FeishuAlertLog(models.Model):
 
 
 class VarietyCode(models.Model):
-    """品相编码映射（v1.9.1）：PLC 无符号整数 → 品相名称，前端可增删改。"""
+    """品相编码映射（v1.9.1；v1.13.0 加线别维度）：编码 → 品相名称。
 
-    code = models.PositiveSmallIntegerField("编码", unique=True)
+    ⚠ v1.13.0：不同产线的 PLC 读到相同编码可能对应不同品相 —— `line` 为空的行
+      是「全线通用」，非空是「该线专属」；解析时线别专属优先，再回退通用。
+    """
+
+    code = models.PositiveSmallIntegerField("编码", db_index=True)
     name = models.CharField("品相名称", max_length=64)
+    line = models.ForeignKey(
+        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
+        related_name="+", verbose_name="线别（空 = 全线通用）",
+    )
     sort = models.PositiveSmallIntegerField("排序", default=0)
     enabled = models.BooleanField("启用", default=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
@@ -1910,16 +1918,24 @@ class VarietyCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "品相编码"
         verbose_name_plural = "品相编码"
+        constraints = [
+            # ⚠ MySQL 唯一索引对 NULL 不去重：通用行（line 空）的同码重复由接口校验拦截
+            models.UniqueConstraint(fields=["line", "code"], name="uniq_variety_line_code"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.name}"
 
 
 class CapacityCode(models.Model):
-    """容量编码映射（v1.9.1）：编码 → 容量 ml + 标准入数（标箱换算用）。"""
+    """容量编码映射（v1.9.1；v1.13.0 加线别维度，同 VarietyCode）。"""
 
-    code = models.PositiveSmallIntegerField("编码", unique=True)
+    code = models.PositiveSmallIntegerField("编码", db_index=True)
     capacity_ml = models.PositiveIntegerField("容量 ml")
+    line = models.ForeignKey(
+        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
+        related_name="+", verbose_name="线别（空 = 全线通用）",
+    )
     standard_in_count = models.PositiveSmallIntegerField(
         "标准入数", null=True, blank=True,
         help_text="标箱换算分母；为空时该容量暂不计算标箱，由前端维护",
@@ -1933,16 +1949,23 @@ class CapacityCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "容量编码"
         verbose_name_plural = "容量编码"
+        constraints = [
+            models.UniqueConstraint(fields=["line", "code"], name="uniq_capacity_line_code"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.capacity_ml}ml"
 
 
 class InCountCode(models.Model):
-    """入数编码映射（v1.9.1）：编码 → 每箱瓶数。"""
+    """入数编码映射（v1.9.1；v1.13.0 加线别维度，同 VarietyCode）。"""
 
-    code = models.PositiveSmallIntegerField("编码", unique=True)
+    code = models.PositiveSmallIntegerField("编码", db_index=True)
     in_count = models.PositiveSmallIntegerField("入数（瓶/箱）")
+    line = models.ForeignKey(
+        ProductionLine, null=True, blank=True, on_delete=models.CASCADE,
+        related_name="+", verbose_name="线别（空 = 全线通用）",
+    )
     sort = models.PositiveSmallIntegerField("排序", default=0)
     enabled = models.BooleanField("启用", default=True)
     updated_at = models.DateTimeField("更新时间", auto_now=True)
@@ -1952,6 +1975,9 @@ class InCountCode(models.Model):
         ordering = ["sort", "code"]
         verbose_name = "入数编码"
         verbose_name_plural = "入数编码"
+        constraints = [
+            models.UniqueConstraint(fields=["line", "code"], name="uniq_incount_line_code"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.code}：{self.in_count}"

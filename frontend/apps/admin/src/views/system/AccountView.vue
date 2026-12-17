@@ -139,9 +139,9 @@ onMounted(load);
     />
 
     <el-table v-loading="loading" :data="rows" size="default">
-      <el-table-column prop="username" label="用户名" width="160" />
-      <el-table-column prop="nickname" label="姓名" width="130" />
-      <el-table-column prop="roleName" label="角色" width="140">
+      <el-table-column prop="username" label="用户名" min-width="160" />
+      <el-table-column prop="nickname" label="姓名" min-width="130" />
+      <el-table-column prop="roleName" label="角色" min-width="140">
         <template #default="{ row }">
           <el-tag :type="row.role === 'viewer' ? 'info' : 'primary'" size="small">{{ row.roleName }}</el-tag>
         </template>
@@ -158,7 +158,7 @@ onMounted(load);
           </el-tag>
         </template>
       </el-table-column>
-      <el-table-column prop="lastLoginAt" label="最近登录" width="180" />
+      <el-table-column prop="lastLoginAt" label="最近登录" min-width="180" />
       <el-table-column label="操作" width="200" fixed="right">
         <template #default="{ row }">
           <template v-if="canManage">

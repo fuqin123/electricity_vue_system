@@ -6,7 +6,7 @@
  */
 import { computed, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
-import { adminApi, type AlarmRecord } from '@eep/shared';
+import { adminApi, clearApiCache, type AlarmRecord } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
 import type { TableColumn } from '@/components/table-types';
@@ -37,6 +37,8 @@ async function ack(row: AlarmRecord) {
     return;
   }
   await adminApi.ackAlarm(row.id);
+  // v1.13.0：清掉 GET 缓存（含 /api/admin/overview），数据中心下轮取数即时反映
+  clearApiCache();
   ElMessage.success('已确认，该告警不再出现在未处理列表'); // 审计日志尚未实现，不谎称写了
 }
 
@@ -56,6 +58,7 @@ async function ackBatch() {
   acking.value = true;
   try {
     const res = await adminApi.ackAlarmsBatch(selected.value.map((r) => r.id));
+    clearApiCache();
     ElMessage.success(`已确认 ${res.acked} 条${res.missing ? `，${res.missing} 条已不存在` : ''}`);
     selected.value = [];
     tableRef.value?.reload();

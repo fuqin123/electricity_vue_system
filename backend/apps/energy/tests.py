@@ -6770,3 +6770,60 @@ class WaterPageDailySeriesTests(TestCase):
         self.assertIsNone(
             series["values"][0], "单表查询不走日汇总口径（严格小时合计，保持不变）"
         )
+
+
+class CodeMapLineTests(TestCase):
+    """v1.13.0：编码映射的线别维度。
+
+    · 不同产线的 PLC 读到相同编码可映射不同容量 / 入数（线别专属行）；
+    · 解析规则：线别专属行优先，回退全线通用行（line 为空）；
+    · 判重按「线别 × 编码」：通用行与线别专属行可并存，同线别同码才 409。
+    """
+
+    def setUp(self):
+        self.ws = ProductionLine.default_workshop()
+        self.l1 = ProductionLine.objects.create(
+            line_code="W821", line_name="映射一线", node_type=ProductionLine.NODE_LINE, parent=self.ws
+        )
+        self.l2 = ProductionLine.objects.create(
+            line_code="W822", line_name="映射二线", node_type=ProductionLine.NODE_LINE, parent=self.ws
+        )
+        # code=92 避开迁移 0033 种子的 0—7 号全局编码
+        self.global_row = CapacityCode.objects.create(
+            code=92, capacity_ml=500, standard_in_count=15, line=None
+        )
+
+    def test_解析线别专属优先回退通用(self):
+        from apps.energy.services.plc import _code_for_line
+
+        specific = CapacityCode.objects.create(
+            code=92, capacity_ml=500, standard_in_count=24, line=self.l1
+        )
+        # 一线：命中专属行
+        self.assertEqual(_code_for_line(CapacityCode, 92, self.l1.id).pk, specific.pk)
+        # 二线：没有专属行 → 回退通用行
+        self.assertEqual(_code_for_line(CapacityCode, 92, self.l2.id).pk, self.global_row.pk)
+        # 未绑定产线的点位 → 通用行
+        self.assertEqual(_code_for_line(CapacityCode, 92, None).pk, self.global_row.pk)
+
+    def test_同线别同码判重而跨线别可并存(self):
+        """⚠ 编码用 92：迁移 0033 会给每个新测试库种子化容量编码 0—7（全线通用）。"""
+        c = Client()
+        payload = lambda line_id: json.dumps(
+            {"kind": "capacity", "code": 92, "capacityMl": 500, "standardInCount": 15, "lineId": line_id}
+        )
+        # 一线专属与二线专属可并存（setUp 已建全局行 (None, 92)，此处不再重建）
+        res = c.post("/api/admin/product-codes/create", data=payload(self.l1.id), content_type="application/json")
+        self.assertEqual(res.status_code, 200, res.content)
+        res = c.post("/api/admin/product-codes/create", data=payload(self.l2.id), content_type="application/json")
+        self.assertEqual(res.status_code, 200, res.content)
+        # 全局行再建同码 → 409
+        res = c.post("/api/admin/product-codes/create", data=payload(None), content_type="application/json")
+        self.assertEqual(res.status_code, 409)
+        # 一线再建同码 → 409
+        res = c.post("/api/admin/product-codes/create", data=payload(self.l1.id), content_type="application/json")
+        self.assertEqual(res.status_code, 409)
+        # 二线再建同码 → 409
+        res = c.post("/api/admin/product-codes/create", data=payload(self.l2.id), content_type="application/json")
+        self.assertEqual(res.status_code, 409)
+        self.assertEqual(CapacityCode.objects.filter(code=92).count(), 3, "全局 + 两条线别专属")

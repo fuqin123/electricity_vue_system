@@ -168,6 +168,8 @@ export interface UtilityMetric {
 /** 车间级聚合数据 */
 export interface WorkshopData {
   lines: LineData[];
+  /** 实时车间电单耗（最近一个已结束小时的 车间电÷车间产量，v1.13.0） */
+  realtimeUnitKwh?: number | null;
   today: {
     /** 产量未接入时为 null（显示 --），不是 0 */
     output: number | null;
@@ -752,6 +754,9 @@ export interface VarietyCodeRow {
   id: number;
   code: number;
   name: string;
+  /** 线别 id；null = 全线通用（v1.13.0） */
+  lineId: number | null;
+  lineName: string;
   sort: number;
   enabled: boolean;
 }
@@ -762,6 +767,8 @@ export interface CapacityCodeRow {
   capacityMl: number;
   /** 标箱换算分母；为空表示该容量暂不计算标箱 */
   standardInCount: number | null;
+  lineId: number | null;
+  lineName: string;
   sort: number;
   enabled: boolean;
 }
@@ -770,6 +777,8 @@ export interface InCountCodeRow {
   id: number;
   code: number;
   inCount: number;
+  lineId: number | null;
+  lineName: string;
   sort: number;
   enabled: boolean;
 }

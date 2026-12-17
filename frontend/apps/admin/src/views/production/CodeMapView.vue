@@ -5,12 +5,13 @@
  * PLC 读取的品相 / 容量 / 入数都是无符号整数，在这里维护编码对照表。
  * 容量行的「标准入数」是标箱换算分母：标箱 = 箱数 × 实际入数 ÷ 标准入数。
  */
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   adminApi,
   type CapacityCodeRow,
   type InCountCodeRow,
+  type LineMaster,
   type ProductCodesResult,
   type VarietyCodeRow
 } from '@eep/shared';
@@ -21,6 +22,14 @@ const kind = ref<Kind>('variety');
 const loading = ref(false);
 const saving = ref(false);
 const data = ref<ProductCodesResult>({ varieties: [], capacities: [], inCounts: [] });
+const lines = ref<LineMaster[]>([]);
+
+/**
+ * v1.13.0：线别筛选与维度。'' = 全部；'global' = 仅全线通用行；
+ * 其余值为产线 id 字符串。不同产线的 PLC 读到相同编码可映射不同行，
+ * 解析规则：线别专属行优先，回退全线通用行。
+ */
+const lineFilter = ref<Record<Kind, string>>({ variety: '', capacity: '', inCount: '' });
 
 const dialog = reactive({
   visible: false,
@@ -30,13 +39,27 @@ const dialog = reactive({
   capacityMl: 300,
   standardInCount: null as number | null,
   inCount: 24,
-  sort: 0
+  sort: 0,
+  lineId: null as number | null
 });
+
+function matchesLine(lineId: number | null): boolean {
+  const f = lineFilter.value[kind.value];
+  if (f === '' || f === undefined) return true;
+  if (f === 'global') return lineId === null;
+  return String(lineId ?? '') === f;
+}
+
+const filteredVarieties = computed(() => data.value.varieties.filter((r) => matchesLine(r.lineId)));
+const filteredCapacities = computed(() => data.value.capacities.filter((r) => matchesLine(r.lineId)));
+const filteredInCounts = computed(() => data.value.inCounts.filter((r) => matchesLine(r.lineId)));
 
 async function load() {
   loading.value = true;
   try {
-    data.value = await adminApi.getProductCodes();
+    const [res, ls] = await Promise.all([adminApi.getProductCodes(), adminApi.getLines({ page: 1, pageSize: 200 })]);
+    data.value = res;
+    lines.value = ls.list.filter((l) => !l.nodeType || l.nodeType === 'line');
   } catch (e) {
     ElMessage.error((e as Error).message);
   } finally {
@@ -53,7 +76,10 @@ function openAdd() {
     capacityMl: 300,
     standardInCount: null,
     inCount: 24,
-    sort: 0
+    sort: 0,
+    lineId: lineFilter.value[kind.value] && lineFilter.value[kind.value] !== 'global'
+      ? Number(lineFilter.value[kind.value])
+      : null
   });
 }
 
@@ -67,14 +93,15 @@ function openEdit(row: VarietyCodeRow | CapacityCodeRow | InCountCodeRow) {
     capacityMl: Number(anyRow.capacityMl ?? 300),
     standardInCount: (anyRow.standardInCount as number | null | undefined) ?? null,
     inCount: Number(anyRow.inCount ?? 24),
-    sort: row.sort
+    sort: row.sort,
+    lineId: (anyRow.lineId as number | null | undefined) ?? null
   });
 }
 
 async function save() {
   saving.value = true;
   try {
-    const base = { code: dialog.code, sort: dialog.sort };
+    const base = { code: dialog.code, sort: dialog.sort, lineId: dialog.lineId };
     if (kind.value === 'variety') {
       const payload = { ...base, name: dialog.name.trim() };
       if (!payload.name) {
@@ -144,11 +171,28 @@ onMounted(load);
     />
 
     <el-card v-loading="loading" shadow="never">
+      <div class="filter-bar">
+        <span class="filter-bar__label">线别筛选</span>
+        <el-select
+          :model-value="lineFilter[kind]"
+          size="small"
+          style="width: 180px"
+          @update:model-value="(v: string) => (lineFilter[kind] = v)"
+        >
+          <el-option label="全部线别" value="" />
+          <el-option label="全线通用" value="global" />
+          <el-option v-for="l in lines" :key="l.id" :label="l.name" :value="String(l.id)" />
+        </el-select>
+        <span class="filter-bar__hint">不同产线的 PLC 读到相同编码时，线别专属行优先于全线通用行</span>
+      </div>
       <el-tabs v-model="kind">
         <el-tab-pane label="品相" name="variety">
-          <el-table :data="data.varieties" border stripe empty-text="暂无品相编码">
+          <el-table :data="filteredVarieties" border stripe empty-text="暂无品相编码">
             <el-table-column prop="code" label="编码" width="100" align="right" />
             <el-table-column prop="name" label="品相名称" min-width="180" />
+            <el-table-column label="线别" min-width="140">
+              <template #default="{ row }">{{ row.lineName }}</template>
+            </el-table-column>
             <el-table-column prop="sort" label="排序" width="90" align="right" />
             <el-table-column label="状态" width="90">
               <template #default="{ row }">
@@ -167,10 +211,13 @@ onMounted(load);
         </el-tab-pane>
 
         <el-tab-pane label="容量" name="capacity">
-          <el-table :data="data.capacities" border stripe empty-text="暂无容量编码">
+          <el-table :data="filteredCapacities" border stripe empty-text="暂无容量编码">
             <el-table-column prop="code" label="编码" width="100" align="right" />
-            <el-table-column prop="capacityMl" label="容量（ml）" width="130" align="right" />
-            <el-table-column label="标准入数" width="130" align="right">
+            <el-table-column prop="capacityMl" label="容量（ml）" min-width="130" align="right" />
+            <el-table-column label="线别" min-width="140">
+              <template #default="{ row }">{{ row.lineName }}</template>
+            </el-table-column>
+            <el-table-column label="标准入数" min-width="120" align="right">
               <template #default="{ row }">{{ row.standardInCount ?? '未配置' }}</template>
             </el-table-column>
             <el-table-column prop="sort" label="排序" width="90" align="right" />
@@ -191,9 +238,12 @@ onMounted(load);
         </el-tab-pane>
 
         <el-tab-pane label="入数" name="inCount">
-          <el-table :data="data.inCounts" border stripe empty-text="暂无入数编码">
+          <el-table :data="filteredInCounts" border stripe empty-text="暂无入数编码">
             <el-table-column prop="code" label="编码" width="100" align="right" />
-            <el-table-column prop="inCount" label="入数（瓶/箱）" width="150" align="right" />
+            <el-table-column prop="inCount" label="入数（瓶/箱）" min-width="150" align="right" />
+            <el-table-column label="线别" min-width="140">
+              <template #default="{ row }">{{ row.lineName }}</template>
+            </el-table-column>
             <el-table-column prop="sort" label="排序" width="90" align="right" />
             <el-table-column label="状态" width="90">
               <template #default="{ row }">
@@ -219,6 +269,12 @@ onMounted(load);
       width="460px"
     >
       <el-form label-width="110px">
+        <el-form-item label="线别">
+          <el-select v-model="dialog.lineId" style="width: 100%">
+            <el-option label="全线通用" :value="null" />
+            <el-option v-for="l in lines" :key="l.id" :label="l.name" :value="l.id" />
+          </el-select>
+        </el-form-item>
         <el-form-item label="编码" required>
           <el-input-number v-model="dialog.code" :min="0" :max="99" controls-position="right" />
         </el-form-item>
@@ -260,4 +316,21 @@ onMounted(load);
 
 <style scoped lang="scss">
 .mb-16 { margin-bottom: 16px; }
+<style scoped lang="scss">
+.filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+
+  &__label {
+    font-size: 13px;
+    color: var(--el-text-color-secondary);
+  }
+
+  &__hint {
+    font-size: 12px;
+    color: var(--el-text-color-placeholder);
+  }
+}
 </style>

@@ -63,8 +63,16 @@ const DIM_NOTE: Record<TrendDim, string> = {
 };
 
 /* ── 综合单位电耗仪表 ─────────────────────────────────── */
+/**
+ * v1.13.0：左上角仪表改为**实时车间电单耗**（最近一个已结束小时的
+ * 车间电 ÷ 车间产量，后端 realtimeUnitKwh，与后台车间电计量同口径），
+ * 不再用「今日累计单耗」—— 累计值被早盘的低产时段拉住，午后变化很钝。
+ */
 const gauge = computed(() => ({
-  actual: (ws.value?.today.unitKwh ?? 0) / 1000,
+  actual:
+    ws.value?.realtimeUnitKwh !== null && ws.value?.realtimeUnitKwh !== undefined
+      ? ws.value.realtimeUnitKwh / 1000
+      : (ws.value?.today.unitKwh ?? 0) / 1000,
   target: ws.value?.targetUnitKwh === null ? null : (ws.value?.targetUnitKwh ?? 0) / 1000,
   yesterday: (ws.value?.yesterday.unitKwh ?? 0) / 1000
 }));

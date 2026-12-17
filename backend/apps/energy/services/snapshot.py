@@ -544,7 +544,22 @@ def build_line(line: ProductionLine, now: datetime | None = None, *, closed: boo
     #   （实测各线 6—44 kWh/h）。这类「口径没错但取值时机错」的问题，
     #   正是最容易被当成设备故障的一类。
     if prod.real:
-        ref = int(prod.by_hour.get(now.hour) or 0)
+        # v1.13.0（#6）：判定用「最近一个已结束且有值的小时」的产量，不再用当前
+        # 小时 —— 当前小时刚开始时产量必然接近 0，整点后的整整一小时里几乎必然
+        # 误判（生产实测 13:40：W101 已产 9802 仍显示停线）。与电力负荷分支的
+        # B-510 同源同修法；生产日后半夜（钟点 0—5）往前找不到时，再回看昨日
+        # 生产日的 23 点格，避免零点刚过时把在产线判成停线。
+        ref = 0
+        for h in range(now.hour - 1, -1, -1):
+            v = prod.by_hour.get(h)
+            if v is not None:
+                ref = int(v)
+                break
+        if ref <= 0 and now.hour < 6:
+            y_info = production_info(line, today - timedelta(days=1))
+            v = y_info.by_hour.get(23)
+            if v is not None:
+                ref = int(v)
         if ref <= 0:
             status = "stopped"
         elif line.rated and ref < line.rated * 0.75:
@@ -866,9 +881,9 @@ def build_workshop(now: datetime | None = None, *, closed: bool = False) -> dict
         EnergyAlarm.LEVEL_MINOR: "warn",
         EnergyAlarm.LEVEL_INFO: "info",
     }
-    for a in EnergyAlarm.objects.filter(
-        status__in=(EnergyAlarm.STATUS_ACTIVE, EnergyAlarm.STATUS_ACKED)
-    ).order_by("-last_at")[:12]:
+    # v1.13.0（#4）：只展示「未处理」——已确认（acked）的告警在实时告警页确认后，
+    # 数据中心与大屏的下一次轮询就该消失，而不是挂着直到自动恢复
+    for a in EnergyAlarm.objects.filter(status=EnergyAlarm.STATUS_ACTIVE).order_by("-last_at")[:12]:
         alerts.append(
             {
                 "level": _to_screen_level.get(a.level, "info"),
@@ -886,8 +901,21 @@ def build_workshop(now: datetime | None = None, *, closed: bool = False) -> dict
     year_row = workshop_total(PeriodSummary.DIM_YEAR)
     w_plan = sum(int(ln["today"]["plan"]) for ln in line_dicts)  # type: ignore[index]
 
+    # v1.13.0（#7）：实时车间电单耗 = 最近一个已结束生产日小时的 车间电 ÷ 车间产量
+    # （与后台「车间电计量」小时单耗同口径：车间电 = 产线 + 辅机节点电表之和，
+    # 生产实测电表全部挂在 line / aux 节点，两个集合一致）。产量缺失或为 0 的
+    # 小时给 null（有电无产不算单耗，绝不补 0 伪装）。
+    realtime_unit = NULL
+    if current_index is not None and current_index > 0:
+        i = current_index - 1
+        hour_out = w_hours[i]["output"]
+        hour_kwh = w_cells[i].value
+        if hour_out is not None and hour_out > 0 and hour_kwh is not None:
+            realtime_unit = round(float(hour_kwh / Decimal(int(hour_out)) * 1000), 3)
+
     return {
         "lines": line_dicts,
+        "realtimeUnitKwh": realtime_unit,
         "today": {
             "output": w_today_out,
             "kwh": round_kwh(w_today),

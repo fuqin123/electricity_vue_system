@@ -54,7 +54,10 @@ function catAxis(data: (string | number)[], opts: { gap?: boolean; interval?: nu
   };
 }
 
-function valAxis(name = '', opts: { min?: number; max?: number; fmt?: (v: number) => string } = {}) {
+function valAxis(
+  name = '',
+  opts: { min?: number; max?: number; fmt?: (v: number) => string; position?: 'left' | 'right' } = {}
+) {
   return {
     type: 'value' as const,
     name,
@@ -69,7 +72,8 @@ function valAxis(name = '', opts: { min?: number; max?: number; fmt?: (v: number
     },
     splitLine: { lineStyle: { color: P.grid, type: [3, 6] as number[] } },
     min: opts.min,
-    max: opts.max
+    max: opts.max,
+    position: opts.position
   };
 }
 
@@ -426,8 +430,11 @@ export function todayChartOption(hours: HourPoint[], currentHour: number): echar
    水/汽 车间总表白
    ══════════════════════════════════════════════════════════ */
 export function utilitySparkOption(util: { water: UtilityMetric; steam: UtilityMetric }): echarts.EChartsOption {
+  // v1.13.0：X 轴按**生产日序**排列（第一格 = 06:00，最后一格 = 次日 05:00），
+  // 与趋势数据（trend[i] = 生产日第 i 格）对齐；旧口径 00—23 时钟序会把
+  // 06:00 起的生产日序列画错位，且起始不在 6 点。
   const cats: string[] = [];
-  for (let i = 0; i < 24; i++) cats.push(pad2(i));
+  for (let i = 0; i < 24; i++) cats.push(pad2((6 + i) % 24));
 
   return {
     animationDuration: 500,
@@ -445,7 +452,12 @@ export function utilitySparkOption(util: { water: UtilityMetric; steam: UtilityM
     },
     grid: { left: 4, right: 4, top: 8, bottom: 2, containLabel: true },
     xAxis: catAxis(cats, { interval: 5, gap: false }),
-    yAxis: valAxis('t/h', { min: 0 }),
+    // v1.13.0：水（左轴）/ 汽（右轴）双纵轴 —— 水的量级远大于汽，共用单轴时
+    // 汽线贴底根本读不出数
+    yAxis: [
+      valAxis('水 t/h', { min: 0 }),
+      valAxis('汽 t/h', { min: 0, position: 'right' })
+    ],
     series: [
       {
         name: '水',
@@ -464,6 +476,7 @@ export function utilitySparkOption(util: { water: UtilityMetric; steam: UtilityM
       {
         name: '汽',
         type: 'line',
+        yAxisIndex: 1,
         data: util.steam.trend,
         smooth: true,
         symbol: 'none',
