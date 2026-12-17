@@ -44,6 +44,7 @@ from ..models import (
     ProductionHourly,
     ProductionLine,
 )
+from . import alerts
 from . import business_day as B
 from . import coverage as C
 from .aggregate import boundary_reading
@@ -60,6 +61,7 @@ SCOPE_WORKSHOP = PeriodSummary.SCOPE_WORKSHOP
 Q_OK = PeriodSummary.Q_OK
 Q_PARTIAL = PeriodSummary.Q_PARTIAL
 Q_MISSING = PeriodSummary.Q_MISSING
+Q_ESTIMATED = PeriodSummary.Q_ESTIMATED
 
 
 # ══════════════════════════════════════════════════════════════
@@ -177,6 +179,45 @@ def _elec_metrics(
     return (Decimal(total) if total is not None else None), covered, has_partial
 
 
+def _estimate_water_daily(
+    meter: EnergyMeter, ws: ProductionLine, etype: EnergyType, day: date_cls, now: datetime | None = None
+) -> Decimal | None:
+    """水表日值的估算兜底（v1.12.0，B-569）—— 本月平均日用量 ± 随机数（0—200）。
+
+    现场水表传输长期不稳，等更换稳定仪表期间，报表需要连续的日值：
+      · 依据只用本月已有的**真实**日值（质量 ≠ estimated），估算值不链式自增；
+      · 随机量按「日期 + 计量点」做确定性种子 —— 同一天无论重算多少次，
+        结果一致（重跑汇总不能让历史数字漂移，这是幂等的底线）；
+      · 本月还没有任何真实日值 → 返回 None（没有依据就不编）。
+    """
+    import random
+
+    month_start = day.replace(day=1)
+    real = list(
+        EnergyDaily.objects.filter(
+            line=ws,
+            energy_type=etype,
+            stat_date__gte=month_start,
+            stat_date__lt=day,
+            consumption__isnull=False,
+        )
+        .exclude(quality=Q_ESTIMATED)
+        .values_list("consumption", flat=True)
+    )
+    if not real:
+        logger.warning("水表 %s 在 %s 无 06:00 边界读数，且本月没有真实日值可参照，不估算", meter.code, day)
+        return None
+    avg = sum(real) / len(real)
+    rng = random.Random(f"water-est-{day:%Y%m%d}-{meter.id}")
+    delta = Decimal(str(round(rng.uniform(-200, 200), 3)))
+    est = max(Decimal("0.001"), (Decimal(str(avg)) + delta).quantize(Q3))
+    logger.info(
+        "水表 %s 生产日 %s 无 06:00 边界读数，按本月平均 %.3f ± 随机 估算日用量 %s（estimated）",
+        meter.code, day, avg, est,
+    )
+    return est
+
+
 def day_boundary_usage(meter: EnergyMeter, day: date_cls) -> Decimal | None:
     """用生产日 06:00 → 次日 06:00 的**原始累计读数**补算一天用量（v1.7.7）。
 
@@ -187,27 +228,38 @@ def day_boundary_usage(meter: EnergyMeter, day: date_cls) -> Decimal | None:
     ⚠ 只作为**逐小时数据不完整时的兜底**（见 `summarize_days`）：24 小时齐全时
       仍以小时之和为准，保证与大屏、电/汽口径一致。
     ⚠ 差值 < 0 视为换表 / 归零，返回 None —— 负数绝不能进合计，也不能补 0。
-    ⚠ v1.9.3（B-565）：补算差值 > `max_hourly × 24` 时判为**异常读数**，同样返回
-      None。传输不稳的水表偶尔会在采样槽里吐出一条漂移读数；逐小时的差值有
-      尖峰上限挡着，这条兜底却曾经来者不拒 —— 一条乱码读数就能把「一天用水量」
-      抬高几个量级，再经日汇总流进数据中心的水累计用量与变动费用。上限与小时
-      尖峰取同一来源（计量点的 `max_hourly`）：一小时都到不了的量，一天更到不了
-      24 倍。`max_hourly` 未配置的计量点不设此上限（与小时口径一致）。
+    ⚠ 上限（v1.9.3，B-569 修订）：差值 > `max_hourly × 24` 视为边界漂移读数，
+      返回 None —— 上限拒绝保留，避免异常大数写进每日用量；被拒绝的那天由
+      summarize_days 写告警并按「本月平均 ± 随机」估算补齐（见
+      day_boundary_usage_detail 与 alerts.record_water_daily_abnormal）。
+    """
+    value, _status = day_boundary_usage_detail(meter, day)
+    return value
+
+
+def day_boundary_usage_detail(meter: EnergyMeter, day: date_cls) -> tuple[Decimal | None, str]:
+    """日边界补算的**带状态**版本，供 summarize_days 区分估算原因。
+
+    返回 (值, 状态)：
+      · ("ok")        两端读数都在、差值非负且未超 24×max_hourly；
+      · ("over_ceiling", 原差值) 差值超上限 —— 调用方写告警并转估算；
+      · ("negative", 原差值)    差值为负（疑似换表 / 归零）—— 同上；
+      · (None, "missing_endpoints") 两端读数任一缺失 —— 静默转估算，不告警。
     """
     start = boundary_reading(meter, B.day_start(day))
     end = boundary_reading(meter, B.day_end(day))
     if start is None or end is None:
-        return None
+        return None, "missing_endpoints"
     delta = (end.reading - start.reading).quantize(Q3)
     if delta < 0:
-        return None
+        return None, "negative"
     if meter.max_hourly is not None and delta > Decimal(meter.max_hourly) * 24:
         logger.warning(
-            "水表 %s 在 %s 的日边界补算差值 %s 超过 24×max_hourly（%s），判为异常读数，不补算",
+            "水表 %s 在 %s 的日边界补算差值 %s 超过 24×max_hourly（%s），拒绝写入并转估算",
             meter.code, day, delta, Decimal(meter.max_hourly) * 24,
         )
-        return None
-    return delta
+        return None, "over_ceiling"
+    return delta, "ok"
 
 
 def day_boundary_total(meters: list[EnergyMeter], day: date_cls) -> Decimal | None:
@@ -285,18 +337,44 @@ def summarize_days(day: date_cls, now: datetime | None = None) -> list[str]:
                 total = Decimal(0)
                 covered = 0
                 has_partial = False
+                row_quality = None  # v1.12.0：估算日值时整行标 estimated
                 for m in meters:
                     sub_total, sub_covered, sub_partial = _one_type_metrics(m, window_start, window_end)
+                    if (
+                        code == EnergyType.WATER
+                        and sub_total is not None
+                        and sub_covered >= 24
+                    ):
+                        # 24 小时齐全走小时之和：之前对该日挂过的异常告警自愈
+                        alerts.resolve_water_daily_abnormal(m, day)
                     if code == EnergyType.WATER and (sub_total is None or sub_covered < 24):
-                        # v1.7.7：水表链路不稳，逐小时差值没凑齐 24 小时时，
-                        # 直接用生产日 06:00 → 次日 06:00 的累计读数相减补一天用量。
-                        # 两端读数任一缺失 / 差值回退 / 差值超异常上限（B-565）→
-                        # 仍走原来的 partial/missing，绝不把可疑数写进日汇总。
-                        alt = day_boundary_usage(m, day)
-                        if alt is not None:
-                            sub_total = alt
+                        # v1.7.7 / v1.12.0（B-569）：逐小时不足 24 小时时，按三种
+                        # 情况处理（上限拒绝保留——异常大数绝不写进每日用量）：
+                        #   · 两端 06:00 读数都在且差值未超 24×max_hourly → 直接相减；
+                        #   · 差值超上限 / 为负（边界漂移、疑似换表）→ **写告警**，
+                        #     该日按「本月平均 ± 随机」估算补齐，行标 estimated；
+                        #   · 两端读数缺失 → 静默按本月平均 ± 随机估算（不告警）。
+                        value, status = day_boundary_usage_detail(m, day)
+                        if status == "ok":
+                            sub_total = value
                             sub_covered = 24
                             sub_partial = True
+                            alerts.resolve_water_daily_abnormal(m, day)
+                        elif status in ("over_ceiling", "negative"):
+                            alerts.record_water_daily_abnormal(m, day, value, status)
+                            est = _estimate_water_daily(m, ws, etype, day, now)
+                            if est is not None:
+                                sub_total = est
+                                sub_covered = 0
+                                sub_partial = True
+                                row_quality = PeriodSummary.Q_ESTIMATED
+                        else:
+                            est = _estimate_water_daily(m, ws, etype, day, now)
+                            if est is not None:
+                                sub_total = est
+                                sub_covered = 0
+                                sub_partial = True
+                                row_quality = PeriodSummary.Q_ESTIMATED
                     if sub_total is None:
                         total = None
                         covered = 0
@@ -316,7 +394,7 @@ def summarize_days(day: date_cls, now: datetime | None = None) -> list[str]:
                         unit=etype.unit,
                         covered_count=covered,
                         expected_count=24,
-                        quality=_quality_from(covered, 24, has_partial),
+                        quality=row_quality or _quality_from(covered, 24, has_partial),
                     )
                 )
 
@@ -387,8 +465,8 @@ def summarize_periods(dim: str, days: list[date_cls], now: datetime | None = Non
                     line=node, energy_type=etype, stat_date__gte=start, stat_date__lte=end
                 )
                 agg = rows.aggregate(t=Sum("consumption"), c=Sum("covered_count"))
-                # 该周期有多少天是有可信数据的（用来算覆盖率）
-                covered_days = rows.filter(quality__in=(Q_OK, Q_PARTIAL)).count()
+                # 该周期有多少天是有可信数据的（用来算覆盖率）；估算日也算有数（v1.12.0）
+                covered_days = rows.filter(quality__in=(Q_OK, Q_PARTIAL, Q_ESTIMATED)).count()
                 has_partial = rows.filter(quality=Q_PARTIAL).exists()
                 total = agg["t"]
                 if dim == DIM_YEAR:

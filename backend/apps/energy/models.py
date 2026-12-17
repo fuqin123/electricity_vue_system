@@ -411,7 +411,7 @@ class EnergyMeter(models.Model):
     unit = models.CharField("单位", max_length=16, default="kWh")
     max_hourly = models.DecimalField(
         "单小时上限", max_digits=18, decimal_places=3, null=True, blank=True,
-        help_text="差值超过它判 spike、不入库（换表/断讯补传会产生尖峰）；日边界补算的异常上限为 24×本值",
+        help_text="差值超过它判 spike、不入库（换表/断讯补传会产生尖峰）；日边界补算差值超过 24×本值同样拒绝（写告警后按本月平均±随机估算补齐，v1.12.0）",
     )
     enabled = models.BooleanField("启用", default=True)
     remark = models.CharField("备注", max_length=200, blank=True, default="")
@@ -775,7 +775,13 @@ class _PeriodSummaryBase(models.Model):
     Q_OK = "ok"
     Q_PARTIAL = "partial"
     Q_MISSING = "missing"
-    QUALITY_CHOICES = [(Q_OK, "完整"), (Q_PARTIAL, "部分时段缺数"), (Q_MISSING, "无数据")]
+    Q_ESTIMATED = "estimated"
+    QUALITY_CHOICES = [
+        (Q_OK, "完整"),
+        (Q_PARTIAL, "部分时段缺数"),
+        (Q_MISSING, "无数据"),
+        (Q_ESTIMATED, "估算值"),
+    ]
 
     line = models.ForeignKey(
         ProductionLine, on_delete=models.CASCADE, related_name="%(class)s_set", verbose_name="产线"
@@ -942,10 +948,12 @@ class PeriodSummary:
     Q_OK = "ok"
     Q_PARTIAL = "partial"
     Q_MISSING = "missing"
+    Q_ESTIMATED = "estimated"
     QUALITY_CHOICES = [
         (Q_OK, "完整"),
         (Q_PARTIAL, "部分时段缺数"),
         (Q_MISSING, "无数据"),
+        (Q_ESTIMATED, "估算值"),
     ]
 
 
@@ -1134,6 +1142,7 @@ class EnergyAlarm(models.Model):
     CAT_COVERAGE = "coverage_low"
     CAT_HOUR_DEVIATION = "hour_deviation"
     CAT_CONSISTENCY = "summary_consistency"
+    CAT_WATER_DAILY = "water_daily_abnormal"
     CATEGORY_CHOICES = (
         (CAT_METER_UNCONNECTED, "计量点未接入"),
         (CAT_METER_FAIL, "计量点采集失败"),
@@ -1143,6 +1152,7 @@ class EnergyAlarm(models.Model):
         (CAT_COVERAGE, "周期覆盖率不足"),
         (CAT_HOUR_DEVIATION, "异常时段待复核"),
         (CAT_CONSISTENCY, "汇总对账不一致"),
+        (CAT_WATER_DAILY, "水日值异常（已按估算补齐）"),
     )
 
     code = models.CharField("告警标识", max_length=120, db_index=True, help_text="稳定标识，用于去重与自动恢复")

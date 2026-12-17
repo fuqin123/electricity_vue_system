@@ -4645,32 +4645,38 @@ class WaterDailyFallbackTests(TestCase):
         self.assertEqual(row.consumption, Decimal("10.000"), "负差值不能进合计")
         self.assertEqual(row.covered_count, 10)
 
-    def test_边界差值超过异常上限时不补算(self):
-        """★ B-565 回归 —— 补算差值 > 24×max_hourly 判异常读数，绝不写进日汇总。
-
-        传输不稳的水表偶尔会在 06:00 边界采样槽里吐出一条漂移读数；逐小时差值
-        有尖峰上限挡着，这条兜底若来者不拒，一条乱码就能把「一天用水量」抬高
-        几个量级，再经日汇总流进数据中心的水累计用量与变动费用。
-        """
+    def test_边界差值超上限时告警并按估算补齐(self):
+        """★ B-569 —— 超上限（> 24×max_hourly）的日值拒绝写入，写告警后按
+        本月平均 ± 随机估算补齐，行标 estimated。上限拒绝（v1.9.3）保留。"""
         EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
         self._hourly(10, "1")
         self._reading(B.day_start(self.DAY), "1000")
         self._reading(B.day_end(self.DAY), "13100")  # 差值 12100 > 24×500，判异常
+        # 本月先有两个真实日值（120 / 100）→ 估算依据 = 平均 110
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.meter.energy_type,
+            stat_date=self.DAY - timedelta(days=10), consumption=Decimal("120"),
+            unit="t", quality=PeriodSummary.Q_PARTIAL,
+        )
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.meter.energy_type,
+            stat_date=self.DAY - timedelta(days=11), consumption=Decimal("100"),
+            unit="t", quality=PeriodSummary.Q_PARTIAL,
+        )
 
         S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
         row = self._daily_row()
-        self.assertEqual(row.consumption, Decimal("10.000"), "异常边界差值不能进日汇总")
-        self.assertEqual(row.covered_count, 10, "补算被否决时覆盖率保持小时表的真实值")
-        self.assertEqual(row.quality, PeriodSummary.Q_PARTIAL)
-
-        # 查询侧（period_rows 读日汇总）拿到的也必须是否决后的诚实值（小时合计），
-        # 而不是那条异常补算值 —— 两条读路径不许分叉
-        key = self.DAY.strftime("%Y-%m-%d")
-        prow = S.period_rows(
-            PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_WORKSHOP, None,
-            [key], now=B.day_end(self.DAY) + timedelta(days=1),
-        )[key]
-        self.assertEqual(prow.water_t, Decimal("10.000"))
+        self.assertEqual(row.quality, PeriodSummary.Q_ESTIMATED, "异常日转估算，行标 estimated")
+        self.assertGreaterEqual(row.consumption, Decimal("-80"))
+        self.assertLessEqual(row.consumption, Decimal("310"))
+        self.assertNotEqual(row.consumption, Decimal("12100"), "异常大数绝不能写进日汇总")
+        # 告警：该日被拒绝的事实必须留痕
+        alarm = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_WATER_DAILY).first()
+        self.assertIsNotNone(alarm, "超上限日值必须写告警")
+        self.assertIn("超上限", alarm.content)
+        # 确定性：同一天重算两次结果一致（重跑汇总不能让估算漂移）
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=2))
+        self.assertEqual(self._daily_row().consumption, row.consumption)
 
     def test_边界差值在上限内时照常补算(self):
         """上限只拦异常：贴近 24×max_hourly 但没超的合法日用量照常补算。"""
@@ -6456,3 +6462,205 @@ class BatchAckAndExportTests(TestCase):
         res = c.get("/api/admin/export/alarms.csv?status=active")
         self.assertEqual(res.status_code, 200)
         self.assertIn("批量确认用告警", res.content.decode("utf-8-sig"))
+
+
+class WaterDailyEstimateTests(TestCase):
+    """v1.12.0（B-569）：水日计量的估算兜底与告警自愈。
+
+    口径（现场决定，等更换稳定仪表期间的过渡方案）：
+      · 逐小时不足 24 小时 → 前后两天 06:00 读数都在就**直接相减**
+        （超 24×max_hourly 的拒绝 + 告警，v1.9.3 逻辑保留）；
+      · 差值超上限 / 为负 → 写 WATER-DAILY-ABNORMAL 告警，该日按
+        「本月平均真实日值 ± 随机(0—200)」估算补齐，行标 estimated；
+      · 06:00 读数缺失 → 静默估算（不告警）；本月无真实日值 → 缺数（不编）；
+      · 小时计量口径完全不动。
+    """
+
+    DAY = datetime(2026, 12, 12).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-WEST", name="水估算网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="W-EST-01", name="估算测试水表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+
+    def setUp(self):
+        EnergyRaw.objects.filter(meter=self.meter).delete()
+        EnergyHourly.objects.filter(meter=self.meter).delete()
+        EnergyDaily.objects.filter(line=self.ws, energy_type=self.meter.energy_type).delete()
+        EnergyAlarm.objects.all().delete()
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
+        # 本月先前两个真实日值 120 / 100 → 平均 110（估算依据）
+
+    def _seed_month_real(self):
+        for offset, value in ((10, "120"), (11, "100")):
+            EnergyDaily.objects.create(
+                line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=self.DAY - timedelta(days=offset), consumption=Decimal(value),
+                unit="t", quality=PeriodSummary.Q_PARTIAL,
+            )
+
+    def _daily_row(self):
+        return EnergyDaily.objects.get(
+            line=self.ws, energy_type=self.meter.energy_type, stat_date=self.DAY
+        )
+
+    def _reading(self, when, value):
+        EnergyRaw.objects.create(
+            meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+            collect_time=when, reading=Decimal(value), ok=True,
+        )
+
+    def test_缺端点时按本月平均估算补齐(self):
+        """6 点边界读数缺失 + 小时不足 → 估算 = 平均 110 ± (0—200)，标 estimated，不告警。"""
+        self._seed_month_real()
+        for h in (10, 11, 12):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, h)
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("5"), quality=EnergyHourly.Q_OK,
+            )
+
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        row = self._daily_row()
+        self.assertEqual(row.quality, PeriodSummary.Q_ESTIMATED)
+        self.assertGreaterEqual(row.consumption, Decimal("-90"))
+        self.assertLessEqual(row.consumption, Decimal("310"))
+        self.assertFalse(
+            EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_WATER_DAILY).exists(),
+            "缺端点属静默估算，不写告警",
+        )
+
+    def test_估算确定性_重算不漂移(self):
+        self._seed_month_real()
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        first = self._daily_row().consumption
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=2))
+        self.assertEqual(self._daily_row().consumption, first, "确定性种子：重算不能让估算漂移")
+
+    def test_负差值也走告警加估算(self):
+        self._seed_month_real()
+        self._reading(B.day_start(self.DAY), "1200")
+        self._reading(B.day_end(self.DAY), "1100")  # 负差值：疑似换表 / 归零
+
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        row = self._daily_row()
+        self.assertEqual(row.quality, PeriodSummary.Q_ESTIMATED)
+        alarm = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_WATER_DAILY).first()
+        self.assertIsNotNone(alarm)
+        self.assertIn("为负", alarm.content)
+
+    def test_本月无真实日值时不估算(self):
+        """本月没有任何真实日值做依据 → 不编数字，保持缺失。"""
+        self._hourly = None  # 占位防误用
+        for h in (10, 11):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, h)
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("5"), quality=EnergyHourly.Q_OK,
+            )
+
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        row = self._daily_row()
+        self.assertEqual(row.quality, PeriodSummary.Q_PARTIAL)
+        self.assertEqual(row.consumption, Decimal("10.000"), "没有依据就不估算，如实给小时合计")
+
+    def test_数据恢复后异常告警自愈(self):
+        self._seed_month_real()
+        # 先制造异常：超上限边界差值
+        self._reading(B.day_start(self.DAY), "1000")
+        self._reading(B.day_end(self.DAY), "13100")
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=1))
+        self.assertTrue(EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_WATER_DAILY).exists())
+
+        # 采集恢复：晚到的正确边界读数覆盖之前那条漂移值（同一时刻唯一键），
+        # 重算 → 24 小时齐全走小时之和，告警自愈
+        EnergyRaw.objects.filter(
+            meter=self.meter, collect_time=B.day_end(self.DAY)
+        ).update(reading=Decimal("1110"))
+        for h in range(24):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, h)
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("5"), quality=EnergyHourly.Q_OK,
+            )
+        S.summarize_days(self.DAY, now=B.day_end(self.DAY) + timedelta(hours=2))
+        row = self._daily_row()
+        self.assertEqual(row.quality, PeriodSummary.Q_OK, "24 小时齐全恢复 ok")
+        self.assertFalse(
+            EnergyAlarm.objects.filter(
+                category=EnergyAlarm.CAT_WATER_DAILY, status=EnergyAlarm.STATUS_ACTIVE
+            ).exists(),
+            "数据恢复后异常告警应自动关闭",
+        )
+
+
+class WaterAlarmSuppressionTests(TestCase):
+    """v1.12.0：水表相关告警按配置抑制（等更换稳定仪表），电表告警不受影响。
+
+    范围：计量点级（未接入 / 采集失败 / 小时质量）与覆盖率；网关离线 /
+    采集停摆是基础设施告警，不受抑制。例外：WATER-DAILY-ABNORMAL 不抑制
+    （现场明确要求保留的「该日是估算值」的留痕）。
+    """
+
+    DAY = datetime(2026, 12, 12).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W814", line_name="抑制一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-SUP", name="抑制网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.water = EnergyMeter.objects.create(
+            code="W-SUP-01", name="抑制水表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+            last_ok=False, last_at=datetime(2026, 12, 12, 8, 0, 0), last_error="read timeout",
+        )
+        cls.elec = EnergyMeter.objects.create(
+            code="E-SUP-01", name="抑制电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+            last_ok=False, last_at=datetime(2026, 12, 12, 8, 0, 0), last_error="read timeout",
+        )
+
+    def test_水表采集失败被抑制而电表照报(self):
+        alerts.evaluate(
+            now=datetime(2026, 12, 12, 9, 0, 0),
+            categories={EnergyAlarm.CAT_METER_FAIL, EnergyAlarm.CAT_METER_UNCONNECTED},
+        )
+        codes = list(EnergyAlarm.objects.values_list("code", flat=True))
+        self.assertNotIn("METER-FAIL:W-SUP-01", codes, "水表告警应被抑制")
+        self.assertNotIn("METER-UNCONNECTED:W-SUP-01", codes)
+        self.assertIn("METER-FAIL:E-SUP-01", codes, "电表告警不受抑制影响")
+
+    def test_覆盖率水行被抑制电行照报(self):
+        """水日行覆盖不足被抑制；电日行覆盖不足照常报。"""
+        # 水日行：结算完成但覆盖不足（stat_date = now 的上一个生产日 12-12）
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.water.energy_type, stat_date=self.DAY,
+            consumption=Decimal("10"), unit="t", covered_count=8, expected_count=24,
+            computed_at=datetime(2026, 12, 13, 6, 40, 0),
+        )
+        # 电日行：同样覆盖不足
+        EnergyDaily.objects.create(
+            line=self.line, energy_type=self.elec.energy_type, stat_date=self.DAY,
+            consumption=Decimal("10"), unit="kWh", covered_count=8, expected_count=24,
+            computed_at=datetime(2026, 12, 13, 6, 40, 0),
+        )
+        alerts.evaluate(
+            now=datetime(2026, 12, 13, 7, 0, 0),
+            categories={EnergyAlarm.CAT_COVERAGE},
+        )
+        cov = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_COVERAGE)
+        self.assertEqual(cov.count(), 1, "只有电的覆盖率告警应存在")
+        self.assertEqual(cov.first().line_id, self.line.id, "留下的必须是电那条")

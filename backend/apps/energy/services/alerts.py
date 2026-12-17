@@ -62,6 +62,14 @@ QUALITY_LOOKBACK_HOURS = 24
 #: 设上限是为了「采集整体停摆」时不要一次灌进几百条把告警页埋掉。
 MAX_PER_RULE = 50
 
+#: 水表相关告警抑制（v1.12.0，B-569）：现场水表传输长期不稳（尖峰 / 回退 /
+#: 覆盖不足 / 采集失败会持续刷告警），等更换稳定仪表后再恢复。
+#: 开关走 settings yaml：`alerts.suppress_water: false` 即可重新打开。
+#: 抑制的范围：计量点级（未接入 / 采集失败 / 小时质量）、周期覆盖率、
+#: 异常时段复核、汇总对账——凡是按「水的能源类型 / 水的计量点」产生的条目；
+#: 网关离线 / 采集停摆属基础设施告警，不受影响。
+SUPPRESS_WATER = conf.get("alerts.suppress_water", True)
+
 #: 日终结算时刻。覆盖率规则只认在此之后重算过的日汇总行：生产日到次日 06:00
 #: 才结束，06:30 是 EEP-Rollup 的固定结算点。门槛取 06:25 而不是 06:30，
 #: 是为了容忍计划任务的几秒抖动；也不能取 06:00 —— rollup 容器在 06:00–06:30
@@ -72,6 +80,31 @@ COVERAGE_SETTLED_AT = time(6, 25)
 
 def _fmt(dt: datetime | None) -> str:
     return f"{dt:%Y-%m-%d %H:%M}" if dt else ""
+
+
+def _skip_meter(meter: EnergyMeter) -> bool:
+    """该计量点是否被告警抑制（当前仅水表；见 SUPPRESS_WATER 说明）。"""
+    return (
+        SUPPRESS_WATER
+        and meter.energy_type_id is not None
+        and EnergyType.objects.filter(id=meter.energy_type_id, type_code=EnergyType.WATER).exists()
+    )
+
+
+def _skip_water_type(etype_id: int | None) -> bool:
+    """按能源类型 id 判抑制（日汇总行 / 小时行共用）。"""
+    if not SUPPRESS_WATER or etype_id is None:
+        return False
+    return EnergyType.objects.filter(id=etype_id, type_code=EnergyType.WATER).exists()
+
+
+def _skip_etype(meter_id: int | None) -> bool:
+    """按计量点 id 判抑制（小时行里只有 meter_id 时用）。"""
+    if not SUPPRESS_WATER or meter_id is None:
+        return False
+    return EnergyHourly.objects.filter(
+        meter_id=meter_id, meter__energy_type__type_code=EnergyType.WATER
+    ).exists()
 
 
 def _stale_hours() -> int:
@@ -142,7 +175,7 @@ def _rule_unconnected(col: _Collector, meters: list[EnergyMeter], first_ok: dict
     这些表已被排除出合计口径（不否决别的表），所以必须在这里显式报出来，
     否则「为什么这块表的数没算进来」就成了看不见的隐式行为。
     """
-    for m in [x for x in meters if x.id not in first_ok][:MAX_PER_RULE]:
+    for m in [x for x in meters if x.id not in first_ok and not _skip_meter(x)][:MAX_PER_RULE]:
         col.add(
             EnergyAlarm.CAT_METER_UNCONNECTED,
             f"METER-UNCONNECTED:{m.code}",
@@ -164,7 +197,7 @@ def _rule_collect_fail(col: _Collector, meters: list[EnergyMeter]) -> None:
       排除掉了 —— 而那恰恰是最该报的一类。这里不再排除：从没成功过的表
       由「未接入」规则覆盖，两者互斥（last_at 为空 → 未接入；有值但 last_ok=False → 失败）。
     """
-    bad = [m for m in meters if m.last_at is not None and m.last_ok is False]
+    bad = [m for m in meters if m.last_at is not None and m.last_ok is False and not _skip_meter(m)]
     for m in bad[:MAX_PER_RULE]:
         col.add(
             EnergyAlarm.CAT_METER_FAIL,
@@ -199,6 +232,19 @@ def _rule_hour_quality(col: _Collector, now: datetime) -> None:
         .annotate(n=Count("id"))
         .order_by("meter_id")
     )
+    per_meter: dict[int, dict[str, int]] = {}
+    water_meter_ids = set()
+    if SUPPRESS_WATER:
+        water_meter_ids = set(
+            EnergyHourly.objects.filter(
+                stat_date__gte=since, quality__in=list(label),
+                meter__energy_type__type_code=EnergyType.WATER,
+            ).values_list("meter_id", flat=True)
+        )
+    for r in rows:
+        if r["meter_id"] in water_meter_ids:
+            continue
+        per_meter.setdefault(r["meter_id"], {})[r["quality"]] = r["n"]
     per_meter: dict[int, dict[str, int]] = {}
     for r in rows:
         per_meter.setdefault(r["meter_id"], {})[r["quality"]] = r["n"]
@@ -320,6 +366,8 @@ def _rule_coverage(col: _Collector, now: datetime) -> None:
         settled_after = datetime.combine(day + timedelta(days=1), COVERAGE_SETTLED_AT)
         rows = EnergyDaily.objects.filter(stat_date=day).select_related("energy_type", "line")
         for r in rows:
+            if SUPPRESS_WATER and _skip_water_type(r.energy_type_id):
+                continue
             if r.computed_at is None or r.computed_at < settled_after:
                 continue
             expected = int(r.expected_count or 0)
@@ -373,6 +421,8 @@ def _rule_hour_deviation(col: _Collector, now: datetime) -> None:
     deviation = DQ.deviation_minutes()
 
     for r in qs[:MAX_PER_RULE]:
+        if _skip_water_type(r.energy_type_id):
+            continue
         if r.start_at is not None and r.end_at is not None:
             period = f"{r.start_at:%m-%d %H:%M}—{r.end_at:%m-%d %H:%M}"
             span_min = int((r.end_at - r.start_at).total_seconds() // 60)
@@ -458,7 +508,14 @@ def _rule_consistency(col: _Collector, now: datetime) -> None:
     def name_of(line_id, etype_id) -> str:
         return f"{line_names.get(line_id, '未知节点')} · {type_names.get(etype_id, '能源')}"
 
-    checked = set(daily_rows) | {k for k in sums}
+    if SUPPRESS_WATER:
+        water_id = water_type_id
+        checked = {
+            k for k in (set(daily_rows) | set(sums))
+            if water_id is None or k[1] != water_id
+        }
+    else:
+        checked = set(daily_rows) | {k for k in sums}
     for key in sorted(checked, key=lambda k: (str(k[2]), str(k[0]), str(k[1]))):
         line_id, etype_id, day = key
         drow = daily_rows.get(key)
@@ -556,3 +613,51 @@ def evaluate(
         "resolved": col.resolved,
         "active": EnergyAlarm.objects.filter(status=EnergyAlarm.STATUS_ACTIVE).count(),
     }
+
+
+# ══════════════════════════════════════════════════════════════
+#  水日值异常（v1.12.0，B-569）—— summarize_days 在拒绝异常日值时调用
+# ══════════════════════════════════════════════════════════════
+
+
+def record_water_daily_abnormal(meter: EnergyMeter, day, delta: Decimal | None, status: str) -> None:
+    """日边界补算差值超上限 / 为负：写告警（该日已按本月平均±随机估算补齐）。
+
+    不走 SUPPRESS_WATER 抑制 —— 这条是现场明确要求保留的水告警：
+    它标记「那一天不是实测值」，是审计与追溯的入口。
+    code 按天去重，重算重复出现时只累加 repeat。
+    """
+    code = f"WATER-DAILY-ABNORMAL:{meter.code}:{day:%Y-%m-%d}"
+    reason = "差值超上限" if status == "over_ceiling" else "差值为负（疑似换表 / 归零）"
+    now = datetime.now()
+    limit = f"24×{meter.max_hourly}" if meter.max_hourly is not None else "未配置"
+    obj = EnergyAlarm.objects.filter(code=code, status__in=(EnergyAlarm.STATUS_ACTIVE, EnergyAlarm.STATUS_ACKED)).first()
+    if obj is None:
+        EnergyAlarm.objects.create(
+            code=code,
+            category=EnergyAlarm.CAT_WATER_DAILY,
+            level=EnergyAlarm.LEVEL_MAJOR,
+            source=meter.name,
+            content=f"{day} 的日边界差值被拒绝（{reason}），该日已按本月平均±随机估算补齐",
+            value=str(delta) if delta is not None else "",
+            threshold=limit,
+            meter=meter,
+            gateway_id=meter.gateway_id,
+            line_id=meter.line_id,
+            occurred_at=now,
+            last_at=now,
+            repeat=1,
+        )
+        logger.info("水日值异常告警：%s %s %s（%s）", meter.code, day, delta, reason)
+        return
+    obj.last_at = now
+    obj.repeat += 1
+    obj.save(update_fields=["last_at", "repeat"])
+
+
+def resolve_water_daily_abnormal(meter: EnergyMeter, day) -> None:
+    """该日重算后得到正常值（小时齐全或边界相减在限内）→ 异常告警自愈。"""
+    EnergyAlarm.objects.filter(
+        code=f"WATER-DAILY-ABNORMAL:{meter.code}:{day:%Y-%m-%d}",
+        status__in=(EnergyAlarm.STATUS_ACTIVE, EnergyAlarm.STATUS_ACKED),
+    ).update(status=EnergyAlarm.STATUS_RESOLVED, resolved_at=datetime.now())
