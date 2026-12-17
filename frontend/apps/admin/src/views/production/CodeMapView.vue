@@ -316,7 +316,7 @@ onMounted(load);
 
 <style scoped lang="scss">
 .mb-16 { margin-bottom: 16px; }
-<style scoped lang="scss">
+
 .filter-bar {
   display: flex;
   align-items: center;
