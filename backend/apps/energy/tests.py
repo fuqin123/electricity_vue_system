@@ -6664,3 +6664,67 @@ class WaterAlarmSuppressionTests(TestCase):
         cov = EnergyAlarm.objects.filter(category=EnergyAlarm.CAT_COVERAGE)
         self.assertEqual(cov.count(), 1, "只有电的覆盖率告警应存在")
         self.assertEqual(cov.first().line_id, self.line.id, "留下的必须是电那条")
+
+
+class WaterPageDailySeriesTests(TestCase):
+    """v1.12.0（B-567 页面侧根因）：水计量页的日 / 月值必须与日汇总同口径。
+
+    现象：日汇总（energy_daily）自估算补齐后 12-10 起天天有值，但水计量页
+    「用量计量」的每日数据停在了 9 号 —— 页面走焦点通道的严格小时合计
+    （24 小时全可信才算），传输不稳后每天都是 None，两张皮。
+    修复：水 / 汽的日 / 月值（聚焦组 = 该类全部启用车间表时）改读日汇总；
+    单表查询（meter=）与电表保持严格口径不变。
+    """
+
+    DAY = datetime(2026, 12, 12).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-WPAGE", name="水页面网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="W-PAGE-01", name="水页面测试表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+        # 日汇总有值（估算补齐），但小时表不可信（当天只有 2 个可信小时）
+        EnergyDaily.objects.create(
+            line=cls.ws, energy_type=cls.meter.energy_type, stat_date=cls.DAY,
+            consumption=Decimal("238"), unit="t", quality=PeriodSummary.Q_ESTIMATED,
+            covered_count=0, expected_count=24,
+        )
+        for h in (10, 11):
+            stat_date, stat_hour = B.hour_bucket(cls.DAY, h)
+            EnergyHourly.objects.create(
+                meter=cls.meter, line=cls.ws, energy_type=cls.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("5"), quality=EnergyHourly.Q_OK,
+            )
+
+    def test_水页日值读日汇总而不是严格小时合计(self):
+        data = ranges.usage_range(
+            self.DAY, self.DAY, granularity="day", kind="water", workshop=None, now=datetime(2026, 12, 13, 8)
+        )
+        series = data["series"][0]
+        self.assertEqual(series["values"], [238.0], "日值应取日汇总的估算值，而不是 None")
+        self.assertEqual(data["totals"]["waterT"], 238.0)
+
+    def test_小时口径保持严格不受影响(self):
+        data = ranges.usage_range(
+            self.DAY, self.DAY, granularity="hour", kind="water", now=datetime(2026, 12, 13, 12)
+        )
+        series = data["series"][0]
+        # 两个可信小时各 5 → 10 点、11 点各 5，其余 None（小时口径不动）
+        vals = series["values"]
+        self.assertEqual([v for v in vals if v is not None], [5.0, 5.0])
+
+    def test_单表查询保持严格口径(self):
+        data = ranges.usage_range(
+            self.DAY, self.DAY, granularity="day", kind="water", meter_code="W-PAGE-01",
+            now=datetime(2026, 12, 13, 8),
+        )
+        series = data["series"][0]
+        self.assertIsNone(
+            series["values"][0], "单表查询不走日汇总口径（严格小时合计，保持不变）"
+        )

@@ -958,15 +958,36 @@ def usage_range(
                 if code == EnergyType.ELECTRIC:
                     quality_series = [mat[b][1] for b in buckets]
             else:
-                vals = []
-                for k in klist:
-                    start_dt, end_dt = B.period_window(dim, k)
-                    vals.append(
-                        _round_for(
-                            unit,
-                            _range_total_kwh(gm, start_dt, end_dt, first_ok=first_ok),
+                # v1.12.0（B-567 页面侧根因）：水 / 汽的日 / 月值改读**日汇总**
+                # （EnergyDaily，含 v1.7.7 边界补算与 v1.12.0 估算值），与数据中心、
+                # 大屏同口径。旧口径对水表走「24 小时全可信」的严格小时合计，
+                # 传输不稳后整天 None——日汇总明明有值（估算 / 相减补齐），页面
+                # 却停在最后一次稳定采集的日期（现场看到的「停在 9 号」）。
+                # 条件：聚焦组恰好等于该能源类型的全部启用车间表（水 / 汽只有
+                # 车间总表口径）；单表查询（meter=）与电表保持严格口径不变。
+                _kind_all_meters = set(
+                    EnergyMeter.objects.filter(
+                        energy_type__type_code=code, enabled=True
+                    ).values_list("id", flat=True)
+                )
+                _group_ids = {m.id for m in gm}
+                if (
+                    code in (EnergyType.WATER, EnergyType.STEAM)
+                    and meter is None
+                    and _group_ids == _kind_all_meters
+                    and _kind_all_meters
+                ):
+                    vals = _utility_series(code, dim, start, end, now, keys) or []
+                else:
+                    vals = []
+                    for k in klist:
+                        start_dt, end_dt = B.period_window(dim, k)
+                        vals.append(
+                            _round_for(
+                                unit,
+                                _range_total_kwh(gm, start_dt, end_dt, first_ok=first_ok),
+                            )
                         )
-                    )
             series.append(
                 {
                     "key": "focus" if len(groups) == 1 else f"focus:{code}",
