@@ -5610,6 +5610,48 @@ class CostWaterTests(TestCase):
         # 若仍按自然日 00:00—24:00 会得到 6×10 + 18×1 = 78。
         self.assertEqual(data["rows"][0]["totalWaterT"], 618.0)
 
+    def test_总用水量优先读日汇总含估算值(self):
+        """v1.12.0：已结算生产日优先读日汇总（估算值也计入），小时合计只作回退。
+
+        水表传输不稳后，小时表缺数 / 偏小，而日汇总有 v1.12.0 的边界相减值
+        与估算值 —— 成本水页的总用水量必须跟上，否则停在最后一次稳定采集。
+        """
+        # 小时表只有 15（会误导的旧口径值；桶避开类夹具的 0—23 点），日汇总 238（估算值）
+        for h in (6, 7, 8):
+            # 桶用生产日次日（12-02 的 12—17 时钟点），避开类夹具占满的 12-01 全天
+            stat_date, stat_hour = B.hour_bucket(self.DAY + timedelta(days=1), h)
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("5"), quality=EnergyHourly.Q_OK,
+            )
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.meter.energy_type, stat_date=self.DAY,
+            consumption=Decimal("238"), unit="t", quality=PeriodSummary.Q_ESTIMATED,
+        )
+        data = cost_water_service.daily_series(self.DAY, self.DAY)
+        self.assertEqual(data["rows"][0]["totalWaterT"], 238.0, "已结算日优先读日汇总")
+
+    def test_当前生产日优先小时合计保持新鲜(self):
+        """当前生产日的日行只是 06:30 的残缺快照，优先用小时合计。"""
+        now = datetime(2026, 12, 2, 12, 0)
+        today = cost_water_service and __import__(
+            "apps.energy.services.business_day", fromlist=["production_day"]
+        ).production_day(now)
+        for h in range(6, 12):
+            stat_date, stat_hour = B.hour_bucket(today, h)
+            EnergyHourly.objects.create(
+                meter=self.meter, line=self.ws, energy_type=self.meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("2"), quality=EnergyHourly.Q_OK,
+            )
+        EnergyDaily.objects.create(
+            line=self.ws, energy_type=self.meter.energy_type, stat_date=today,
+            consumption=Decimal("999"), unit="t", quality=PeriodSummary.Q_PARTIAL,
+        )
+        totals = cost_water_service._total_water_map(today, today, now=now)
+        self.assertEqual(totals.get(today), 12.0, "进行中的生产日优先小时合计（12）而非日行快照（999）")
+
     def test_11点30后才拉取且昨日已采则跳过(self):
         before = datetime(2026, 12, 2, 11, 29)
         due = datetime(2026, 12, 2, 11, 30)

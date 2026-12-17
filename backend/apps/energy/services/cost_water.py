@@ -28,7 +28,7 @@ from datetime import date as date_cls
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 
-from ..models import CostWaterDaily, EnergyHourly, EnergyMeter, EnergyType
+from ..models import CostWaterDaily, EnergyDaily, EnergyHourly, EnergyMeter, EnergyType
 from . import business_day as B
 
 logger = logging.getLogger(__name__)
@@ -133,30 +133,64 @@ def if_due(now: datetime) -> bool:
     ).exists()
 
 
-def _total_water_map(start: date_cls, end: date_cls) -> dict[date_cls, float]:
-    """本系统水表按**生产日**（06:00—次日 06:00）的用量合计。
+def _total_water_map(start: date_cls, end: date_cls, now: datetime | None = None) -> dict[date_cls, float]:
+    """本系统水表按**生产日**（06:00—次日 06:00）的用量合计 —— v1.12.0 起读**日汇总**。
 
-    v1.8.8：成本水页与用量计量统一按生产日切分，不再用自然日 00:00—24:00。
-    缺数不补 0：某个生产日没有任何可信小时 → 不出现在 map 里（调用方按 None 处理）。
+    v1.8.8 版本逐小时 SUMMABLE 求和；水表传输长期不稳后，小时合计缺数 / 偏小
+    （v1.12.0 的日边界相减值与估算值只落在日汇总，小时表里没有），成本水页与
+    水单耗的「总用水量」随之停更（B-567 同族）。现在的口径：
+      · 已结算生产日（< 当前生产日）→ 优先读日汇总行（含 estimated 估算值），
+        没有日行的天回退小时合计；
+      · 当前生产日（还在进行）→ 优先小时合计（日行只是 06:30 的残缺快照），
+        没有小时数据的时刻回退日行。
+    缺数不补 0：两种来源都没有的天不出现在 map（调用方按 None 处理）。
+    浮点累加的尾巴统一保留 3 位小数。
     """
+    now = now or datetime.now()
+    today_pd = B.production_day(now)
     meters = list(
         EnergyMeter.objects.filter(energy_type__type_code=EnergyType.WATER, enabled=True)
     )
     if not meters:
         return {}
-    rows = EnergyHourly.objects.filter(
+    water_type_id = meters[0].energy_type_id
+    line_ids = list({m.line_id for m in meters if m.line_id})
+
+    # 来源①：日汇总（车间水行，含 estimated 估算值）
+    daily_by_day: dict[date_cls, float] = {
+        r["stat_date"]: float(r["consumption"])
+        for r in EnergyDaily.objects.filter(
+            energy_type_id=water_type_id,
+            line_id__in=line_ids,
+            stat_date__gte=start,
+            stat_date__lte=end,
+            consumption__isnull=False,
+        ).values("stat_date", "consumption")
+    }
+    # 来源②：小时合计（按生产日归集）
+    hourly_rows = EnergyHourly.objects.filter(
         B.hour_q(B.day_start(start), B.day_end(end)),
         meter__in=meters,
         quality__in=EnergyHourly.SUMMABLE,
+        consumption__isnull=False,
     ).values_list("stat_date", "stat_hour", "consumption")
-    by_day: dict[date_cls, float] = {}
-    for stat_date, stat_hour, consumption in rows:
+    hourly_by_day: dict[date_cls, float] = {}
+    for stat_date, stat_hour, consumption in hourly_rows:
         day = B.day_of_hour(stat_date, stat_hour)
-        if day < start or day > end:
-            continue
-        by_day[day] = by_day.get(day, 0.0) + float(consumption or 0)
-    # 浮点累加可能带出 0.0000000001 之类的尾巴，统一最大保留 3 位小数
-    return {d: round(v, 3) for d, v in by_day.items()}
+        hourly_by_day[day] = hourly_by_day.get(day, 0.0) + float(consumption or 0)
+
+    out: dict[date_cls, float] = {}
+    day = start
+    while day <= end:
+        if day == today_pd:
+            primary, fallback = hourly_by_day.get(day), daily_by_day.get(day)
+        else:
+            primary, fallback = daily_by_day.get(day), hourly_by_day.get(day)
+        value = primary if primary is not None else fallback
+        if value is not None:
+            out[day] = round(value, 3)
+        day += timedelta(days=1)
+    return out
 
 
 def _utilization(cost: float | None, total: float | None) -> float | None:
