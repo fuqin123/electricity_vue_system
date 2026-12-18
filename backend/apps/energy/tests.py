@@ -5174,6 +5174,26 @@ class PlcProductionTests(TestCase):
         call_command("seed_product_codes", stdout=StringIO())
         self.assertEqual(CapacityCode.objects.get(code=2).standard_in_count, 15)
 
+    def test_种子命令兼容同编码绑定多线别(self):
+        """★ B-573 回归 —— 同一 code 已按线别存多行时，seed 不得崩、不得重复建行。
+
+        生产实测 2026-12-18：现场用 v1.13.1 的多线别绑定把同一编码挂到 3 个线别，
+        容器重启时 entrypoint 的 seed_product_codes 用 get_or_create(code=…)
+        撞 MultipleObjectsReturned 当场退出，backend 反复重启起不来。
+        种子的语义是「只补缺失编码」：任一同码行存在就跳过。
+        """
+        call_command("seed_product_codes", stdout=StringIO())  # 先铺默认行
+        line_a = ProductionLine.objects.create(line_code="B7", line_name="七线")
+        line_b = ProductionLine.objects.create(line_code="B8", line_name="八线")
+        # 现场操作：同一编码 0 按线别各建一行，与默认全局行并存 → 同码 3 行
+        for ln in (line_a, line_b):
+            row = VarietyCode.objects.create(code=0, name=f"百事-{ln.line_code}", sort=0)
+            row.lines.add(ln)
+
+        call_command("seed_product_codes", stdout=StringIO())  # 旧实现在这里抛 MultipleObjectsReturned
+        self.assertEqual(VarietyCode.objects.filter(code=0).count(), 3, "不新增重复行")
+        call_command("seed_product_codes", stdout=StringIO())  # 幂等再跑一遍也不崩
+
     def test_低于统计下限的小时箱数按0入库(self):
         """v1.8.8：低于系统参数下限的小时箱数直接写 0，避免电眼误触污染统计。"""
         SystemParam.objects.update_or_create(

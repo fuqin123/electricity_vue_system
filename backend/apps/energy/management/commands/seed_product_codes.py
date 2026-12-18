@@ -32,26 +32,28 @@ class Command(BaseCommand):
 
     def handle(self, *args, **opts):
         created = 0
+        # v1.13.1 起三张编码表有「线别」维度（lines 多对多），同一 code 可以
+        # 按线别存多行 —— get_or_create 里的 .get() 会撞 MultipleObjectsReturned
+        # （生产实机 2026-12-18 重启时暴露：同码已绑 3 个线别，entrypoint seed
+        # 当场崩掉，backend 起不来）。种子的语义是「只补缺失编码」：
+        # 任一同码行存在就跳过，不再创建全局行。
         for sort, (code, name) in enumerate(VARIETY):
-            _, made = VarietyCode.objects.get_or_create(
-                code=code, defaults={"name": name, "sort": sort}
-            )
-            created += 1 if made else 0
+            if VarietyCode.objects.filter(code=code).exists():
+                continue
+            VarietyCode.objects.create(code=code, name=name, sort=sort)
+            created += 1
         for sort, (code, ml, standard_in) in enumerate(CAPACITY):
-            _, made = CapacityCode.objects.get_or_create(
-                code=code,
-                defaults={
-                    "capacity_ml": ml,
-                    "standard_in_count": standard_in,
-                    "sort": sort,
-                },
+            if CapacityCode.objects.filter(code=code).exists():
+                continue
+            CapacityCode.objects.create(
+                code=code, capacity_ml=ml, standard_in_count=standard_in, sort=sort
             )
-            created += 1 if made else 0
+            created += 1
         for sort, (code, value) in enumerate(IN_COUNT):
-            _, made = InCountCode.objects.get_or_create(
-                code=code, defaults={"in_count": value, "sort": sort}
-            )
-            created += 1 if made else 0
+            if InCountCode.objects.filter(code=code).exists():
+                continue
+            InCountCode.objects.create(code=code, in_count=value, sort=sort)
+            created += 1
 
         self.stdout.write(self.style.SUCCESS(f"编码映射：新增 {created} 条（已存在跳过）"))
         if opts["show"]:
