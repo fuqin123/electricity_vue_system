@@ -272,6 +272,10 @@ def current_hour_usage(meter: EnergyMeter, now: datetime | None = None) -> dict 
     实测查 09-27 时，一线 23 点显示 85 kWh（真值 8.1）、三线显示 3285 kWh（真值 343.1）
     —— 相当于把 10 个小时的用量塞进一格，还把这一格标成「进行中」。
     数字大到没有人会怀疑它是补出来的，所以危害是把日累计和单耗一起带偏。
+
+    ⚠ v1.13.2 修正（B-572）：参考值同样要过 max_hourly 上限 —— 参考值只是
+    「进行中小时的部分用量」，必然不超过整小时上限；超限说明读数在小时内
+    发生了漂移（如市政水表断讯补传），与整点结算的 spike 同一判定、一律丢弃。
     """
     now = now or datetime.now()
     hour_start = datetime.combine(now.date(), time(now.hour))
@@ -289,9 +293,17 @@ def current_hour_usage(meter: EnergyMeter, now: datetime | None = None) -> dict 
     first, latest = in_hour[0], in_hour[-1]
     progress = (latest.collect_time - first.collect_time).total_seconds() / 3600
     delta = (latest.reading - first.reading).quantize(Q3)
+    bounded = {"progress": max(0.0, min(progress, 1.0))}
     if delta < 0:  # 换表 / 归零
-        return {"usage": None, "progress": max(0.0, min(progress, 1.0)), "reset": True}
-    return {"usage": delta, "progress": max(0.0, min(progress, 1.0)), "reset": False}
+        return {"usage": None, **bounded, "reset": True}
+    # v1.13.2（B-572）：参考值路径同样要有异常上限。生产实测 14:36，市政水表
+    # 14:00→14:15 漂移 +295.65 万（上限 500）：13 时同一个尖峰已被 compute_hour
+    # 判 spike 丢弃，14 时（进行中）的参考值却从这里原样画到大屏水/汽图上，
+    # 连带把日累计和瞬时流量一起抬高。参考值是进行中小时的部分用量，必然
+    # 不超过整小时上限（max_hourly 与小时尖峰同一配置来源），超限一律丢弃。
+    if meter.max_hourly is not None and delta > Decimal(meter.max_hourly):
+        return {"usage": None, **bounded, "spike": True}
+    return {"usage": delta, **bounded, "reset": False, "spike": False}
 
 
 def explain_hour(meter: EnergyMeter, day: date_cls, hour: int) -> dict:

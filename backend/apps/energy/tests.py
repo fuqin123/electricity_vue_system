@@ -378,6 +378,34 @@ class AggregationTests(TestCase):
         self.assertEqual(res["usage"], Decimal("12.000"))
         self.assertAlmostEqual(res["progress"], 0.4917, places=2)
 
+    def test_当前小时参考值超上限判尖峰丢弃(self):
+        """★ v1.13.2（B-572）回归 —— 进行中小时的参考值同样要过 max_hourly 上限。
+
+        生产实测 2026-12-18 14:36：市政水表 14:00→14:15 漂移 +295.65 万（上限 500）。
+        13 时同一个尖峰已被整点结算（compute_hour）判 spike 丢弃，14 时（进行中）
+        走参考值路径却没有上限判定，295 万吨被原样画到大屏水/汽图上，瞬时流量
+        冲到 1193 万 t/h，本生产日累计跟着虚高。参考值只是进行中小时的部分用量，
+        必然不超过整小时上限，超限一律丢弃（与整点结算的 spike 同一判定）。
+        """
+        meter = self.make_meter(max_hourly=Decimal("10"))
+        self.read(meter, datetime(2026, 9, 22, 14, 0, 30), "100")
+        self.read(meter, datetime(2026, 9, 22, 14, 30, 0), "400")  # 漂移 +300 > 10
+
+        res = current_hour_usage(meter, now=datetime(2026, 9, 22, 14, 30, 0))
+        self.assertIsNotNone(res)
+        self.assertIsNone(res["usage"], "超上限的参考值必须丢弃，不能当真")
+        self.assertTrue(res["spike"])
+
+    def test_当前小时参考值在上限内照常给出(self):
+        """上限内的小时参考值不受影响（partial 参考值是设计内行为）。"""
+        meter = self.make_meter(max_hourly=Decimal("10"))
+        self.read(meter, datetime(2026, 9, 22, 14, 0, 30), "100")
+        self.read(meter, datetime(2026, 9, 22, 14, 30, 0), "105")
+
+        res = current_hour_usage(meter, now=datetime(2026, 9, 22, 14, 30, 0))
+        self.assertEqual(res["usage"], Decimal("5.000"))
+        self.assertFalse(res["spike"])
+
     def test_当前小时只有一条读数时不给参考值(self):
         """★ 每小时采样节奏下，本小时只有一条读数（就是整点边界读数）时不能给参考值。
 
@@ -4723,6 +4751,26 @@ class WaterDailyFallbackTests(TestCase):
         now = B.day_start(self.DAY + timedelta(days=1)) + timedelta(hours=2)
         data = build_overview(now=now, closed=False)
         self.assertEqual(data["workshop"]["yesterday"]["waterT"], 120.0)
+
+    def test_大屏进行中小时的水尖峰同样丢弃(self):
+        """★ v1.13.2（B-572）回归 —— 大屏水/汽图「进行中」一格也要过异常上限。
+
+        生产实测（2026-12-18 14:36，还没到 15 点）：14 时格子已经画着 2956519.5 t
+        —— 市政水表 14:00→14:15 漂移 +295.65 万（上限 500），13 时同一个尖峰
+        已被整点结算丢弃，14 时（进行中）的参考值却没判定。修复后该格必须
+        如实缺数（None），瞬时流量与本生产日累计不得被它抬高。
+        """
+        EnergyMeter.objects.filter(pk=self.meter.pk).update(max_hourly=Decimal("500"))
+        # 现在 = 生产日 DAY 次日 08:30，进行中的是第 2 格（08 时）
+        now = datetime(2026, 10, 23, 8, 30)
+        self._reading(datetime(2026, 10, 23, 8, 0, 11), "1575342")
+        self._reading(datetime(2026, 10, 23, 8, 15, 3), "4531861.5")  # Δ = +2956519.5
+
+        data = build_overview(now=now, closed=False)
+        water = data["workshop"]["utility"]["water"]
+        self.assertIsNone(water["trend"][2], "进行中小时的尖峰参考值必须丢弃，如实缺数")
+        self.assertIsNone(water["rateNow"], "尖峰格不应再给瞬时流量")
+        self.assertIsNone(water["today"], "没有任何可信小时时，本生产日累计不应被尖峰撑起来")
 
 
 class PlcProductionTests(TestCase):
