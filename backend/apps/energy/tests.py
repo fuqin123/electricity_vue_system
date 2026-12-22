@@ -5402,12 +5402,13 @@ class PlcProductionTests(TestCase):
         self.assertIn(10.0, [v for v in body["production"]["values"] if v is not None])
         self.assertTrue(body["unitConsumption"]["unit"].endswith("/标箱"))
 
-    def test_单耗图标准线按口径下发(self):
+    def test_单耗图标准线只在选到产线时下发(self):
         """v1.13.4：/api/energy/range 的 unitConsumption.standard —— 单耗图虚线数据源。
 
-        口径：选了具体产线 → 该线**当前产品容量**（测试产品 500ml → 500ml）对应的
-        电标准；车间合计等其他口径 → 各线标准的算术平均（即大屏「车间目标」）；
-        未标定 → None，前端不画线。水 / 汽单耗是 kg 口径，不下发（standard 无键）。
+        口径（现场确认 2026-12-22）：**只在选到具体产线时**下发该线当前产品容量
+        （测试产品 500ml → 500ml）对应的电标准；车间合计等其他口径不下发——
+        车间的标准现场没有单独设置，拿各线平均冒充「车间标准」会误导。
+        未标定的线 → None，前端不画线。水 / 汽单耗是 kg 口径，不下发（无键）。
         """
         StandardUnitConsumption.objects.create(
             line=self.line, energy_type=etype(), bottle_capacity="500ml", value=Decimal("8.5")
@@ -5426,10 +5427,9 @@ class PlcProductionTests(TestCase):
 
         res_all = self._api("get", "/api/energy/range", base)
         self.assertEqual(res_all.status_code, 200, res_all.content)
-        self.assertEqual(
-            res_all.json()["unitConsumption"]["standard"],
-            8.5,
-            "非选线口径 → 各线标准平均（测试库只有本线标定，平均即 8.5）",
+        self.assertIsNone(
+            res_all.json()["unitConsumption"].get("standard"),
+            "车间合计等非选线口径不下发标准——车间标准现场未设置，各线平均会误导",
         )
 
         # 未标定的线 → None（前端不画线）；三段式产品同样按容量段解析

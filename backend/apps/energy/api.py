@@ -1221,9 +1221,10 @@ def usage_range(request: HttpRequest) -> JsonResponse:
         return json_err(str(exc))
     # v1.13.4：单耗图的标准线 —— 按「能源配置管理 → 标准单耗配置」给当前口径
     # 下发参考值，前端在单耗曲线上画虚线（同一根纵轴，颜色区分）。
-    #   · 选了具体产线 → 该线**当前产品容量**对应的电标准（standard_for_line，
-    #     产品为三段式「品相/容量/入数」后按容量匹配恢复生效）；
-    #   · 车间合计 / 其他口径 → 各线标准的算术平均（即大屏的「车间目标」）。
+    # ⚠ 只在**选到具体产线**时下发该线「当前产品容量」对应的电标准
+    #   （standard_for_line，产品为三段式「品相/容量/入数」后按容量匹配恢复生效）。
+    #   车间合计等其他口径**不下发**：车间的标准现场没有单独设置，拿各线平均
+    #   冒充「车间标准」会误导（现场确认，2026-12-22）。
     # 只对电（kWh/*）下发：水 / 汽单耗是 kg 口径且现场尚未标定，留空不下发。
     unit_consumption = data.get("unitConsumption") or {}
     if str(unit_consumption.get("unit", "")).startswith("kWh"):
@@ -1231,9 +1232,7 @@ def usage_range(request: HttpRequest) -> JsonResponse:
         if scope_line:
             line_row = ProductionLine.objects.filter(line_code=scope_line).first()
             std_val = STD.standard_for_line(line_row, EnergyType.ELECTRIC) if line_row else None
-        else:
-            std_val = STD.workshop_standard()
-        unit_consumption["standard"] = float(std_val) if std_val is not None else None
+            unit_consumption["standard"] = float(std_val) if std_val is not None else None
     data["cadence"] = slots.describe()
     data["serverDate"] = day.isoformat()
     data["fromHour"] = start_at.strftime("%Y-%m-%d %H:%M")
