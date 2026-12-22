@@ -629,6 +629,8 @@ export function useEnergyUsage(energy: UsageEnergy) {
         // v1.8.6：单耗曲线统一紫罗兰，和用量（蓝/黄）、产量（绿柱）区分开
         color: UNIT_COLOR,
         data: unitValues.value,
+        // v1.13.4：标准单耗虚线（后端只对电下发；null = 未标定不画）
+        standard: data.value?.unitConsumption?.standard ?? null,
         emptyHint: '产量为 0 或未接入，单耗无法计算'
       });
     }

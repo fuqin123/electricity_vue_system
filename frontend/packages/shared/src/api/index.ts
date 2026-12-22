@@ -1465,6 +1465,12 @@ export interface UsageRangeResult {
   unitConsumption?: {
     values: (number | null)[];
     unit: string;
+    /**
+     * v1.13.4：标准单耗参考线（仅电下发，kWh/标箱）。
+     * 选了具体产线 = 该线当前产品容量对应的电标准；车间合计 = 各线标准的平均
+     * （即大屏「车间目标」）。null / 缺省 = 未标定，前端不画线。
+     */
+    standard?: number | null;
   };
 }
 

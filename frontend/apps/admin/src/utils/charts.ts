@@ -16,10 +16,14 @@ const C = {
   text: "#1d2129",
   /** 单耗专用色（v1.8.6）：紫罗兰，与蓝/绿/黄/红四种用量色都能区分 */
   unit: "#722ed1",
+  /** 标准单耗参考线（v1.13.4）：橙色虚线，与紫罗兰单耗曲线、蓝/绿用量产量都区分开 */
+  standard: "#fa8c16",
 };
 
 /** 单耗曲线统一颜色 —— 后台所有单耗曲线共用（数据中心累计单耗、计量页单耗） */
 export const UNIT_COLOR = C.unit;
+/** 标准单耗虚线颜色（v1.13.4，计量页单耗图的参考线） */
+export const STANDARD_COLOR = C.standard;
 
 const FONT = "PingFang SC, Microsoft YaHei, sans-serif";
 
@@ -774,6 +778,12 @@ export interface EnergyUsageSeries {
   emptyHint?: string;
   /** 图表形态：用量/单耗用线，产量用柱（v1.8.1） */
   type?: 'line' | 'bar';
+  /**
+   * v1.13.4：标准单耗参考线（kWh/标箱）—— 仅电的单耗序列会带。
+   * 画在该序列**同一根纵轴**上的橙色虚线（markLine），与单耗曲线颜色区分；
+   * null / 缺省 = 未标定，不画。
+   */
+  standard?: number | null;
 }
 
 export function energyUsageOption(
@@ -848,6 +858,26 @@ export function energyUsageOption(
       lineStyle: { width: 2.2, color: s.color },
       itemStyle: { color: s.color, borderColor: "#ffffff", borderWidth: 1.5, opacity: s.type === "bar" ? 0.75 : 1 },
       areaStyle: s.type === "bar" ? undefined : { color: s.color, opacity: 0.1 },
+      // v1.13.4：标准单耗参考线 —— markLine 落在所属序列自己的纵轴上
+      // （与单耗同轴，可直接对比），橙色虚线与紫罗兰单耗曲线区分；
+      // 线端标注「标准 X.XXX」，未标定（null）时不画。
+      ...(s.standard !== null && s.standard !== undefined
+        ? {
+            markLine: {
+              silent: true,
+              symbol: "none",
+              lineStyle: { type: "dashed" as const, width: 1.6, color: STANDARD_COLOR },
+              label: {
+                formatter: `标准 ${Number(s.standard).toFixed(3)}`,
+                position: "insideEndTop" as const,
+                color: STANDARD_COLOR,
+                fontSize: 11,
+                fontFamily: FONT,
+              },
+              data: [{ yAxis: Number(s.standard) }],
+            },
+          }
+        : {}),
     })),
   } as EChartsOption;
 }
