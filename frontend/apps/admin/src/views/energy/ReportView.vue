@@ -12,7 +12,7 @@
  */
 import { computed, onMounted, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { adminApi, type DailyEnergyReport } from '@eep-shared';
+import { adminApi, type DailyEnergyReport } from '@eep/shared';
 import type { TableColumn as LocalColumn } from '@/components/table-types';
 import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
@@ -45,13 +45,6 @@ async function load() {
 }
 
 onMounted(load);
-
-interface LineCell {
-  name: string;
-  kwh: number | null;
-  output: number | null;
-  unitKwh: number | null;
-}
 
 /** 动态列：日期（固定左）+ 各线三列 + 小计 / 全厂列 */
 const columns = computed<LocalColumn[]>(() => {
@@ -102,7 +95,7 @@ function exportCsv() {
     ElMessage.warning('当前没有可导出的数据');
     return;
   }
-  const cols = columns.value.filter((c) => c.prop !== 'quality' || true) as LocalColumn[];
+  const cols = columns.value;
   const head = cols.map((c) => c.label.replace(/,/g, '，'));
   const lines = [head.join(',')];
   for (const row of r.days as unknown as Record<string, unknown>[]) {
