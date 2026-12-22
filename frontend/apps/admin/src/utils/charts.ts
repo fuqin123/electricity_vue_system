@@ -794,6 +794,15 @@ export function energyUsageOption(
   const shown = series.filter((s) =>
     s.data.some((v) => v !== null && v !== undefined),
   );
+  // ⚠ 带标准线的轴必须把 max 抬到盖过标准值（留 15% 余量）：现场实际单耗
+  //   可能远低于标准（如实际 ~0.15、标准 0.52），轴按数据自适应到 0—0.35 时
+  //   markLine 会画在网格外，看起来就是「没有虚线」（生产实测 2026-12-22）。
+  const axisWithStandard = (s: EnergyUsageSeries | undefined) =>
+    s?.standard !== null && s?.standard !== undefined
+      ? {
+          max: (v: { max: number }) => Math.max(v.max, Number(s.standard) * 1.15),
+        }
+      : {};
   // 序列与轴**一一对应**（第 i 条序列用第 i 根轴）。
   // 之前写成 `i === 0 ? 0 : i + 1`，第二条序列指向了不存在的 yAxis，
   // ECharts 直接抛 `yAxis "0" not found` —— 而且它是在 ChartPanel 的 mounted 里抛的，
@@ -836,13 +845,14 @@ export function energyUsageOption(
     },
     xAxis: catAxis(labels, opts.labelInterval ?? "auto"),
     yAxis: [
-      { ...valAxis(shown[0]?.unit ?? ""), position: "left", min: 0 },
+      { ...valAxis(shown[0]?.unit ?? ""), position: "left", min: 0, ...axisWithStandard(shown[0]) },
       ...shown.slice(1).map((s, i) => ({
         ...valAxis(s.unit),
         position: "right" as const,
         offset: (i + 1) * 56,
         min: 0,
         splitLine: { show: false },
+        ...axisWithStandard(s),
       })),
     ],
     series: shown.map((s, i) => ({
