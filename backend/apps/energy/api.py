@@ -86,6 +86,7 @@ from .models import (
     ProductionHourly,
     ProductionLine,
     StandardUnitConsumption,
+    WorkshopStandard,
     SystemParam,
     VideoChannel,
     VideoGatewayConfig,
@@ -1219,19 +1220,32 @@ def usage_range(request: HttpRequest) -> JsonResponse:
     except ValueError as exc:
         # 绑定 / 单表不存在、跨车间、跨能源 —— 一律明确报错，不静默退化成别的口径
         return json_err(str(exc))
-    # v1.13.4：单耗图的标准线 —— 按「能源配置管理 → 标准单耗配置」给当前口径
-    # 下发参考值，前端在单耗曲线上画虚线（同一根纵轴，颜色区分）。
-    # ⚠ 只在**选到具体产线**时下发该线「当前产品容量」对应的电标准
-    #   （standard_for_line，产品为三段式「品相/容量/入数」后按容量匹配恢复生效）。
-    #   车间合计等其他口径**不下发**：车间的标准现场没有单独设置，拿各线平均
-    #   冒充「车间标准」会误导（现场确认，2026-12-22）。
-    # 只对电（kWh/*）下发：水 / 汽单耗是 kg 口径且现场尚未标定，留空不下发。
+    # v1.13.4/5：单耗图的标准线 —— 按当前口径下发参考值，前端画虚线（同纵轴）。
+    #   · 选到具体产线 → 该线「当前产品容量」对应的电标准（standard_for_line）；
+    #   · 车间合计等其他口径 → 「车间标准单耗」配置（电 kWh/标箱、水/汽 kg/标箱，
+    #     v1.13.5 起现场给定 0.56 / 9.86 / 0.22，配置页可改；电未配置时退回各线
+    #     平均的旧行为，水 / 汽未配置如实 null）。
     unit_consumption = data.get("unitConsumption") or {}
-    if str(unit_consumption.get("unit", "")).startswith("kWh"):
-        scope_line = (data.get("production") or {}).get("line")
-        if scope_line:
-            line_row = ProductionLine.objects.filter(line_code=scope_line).first()
-            std_val = STD.standard_for_line(line_row, EnergyType.ELECTRIC) if line_row else None
+    energy_code = {"elec": EnergyType.ELECTRIC, "water": EnergyType.WATER, "steam": EnergyType.STEAM}.get(
+        (q("kind") or "").lower()
+    )
+    if unit_consumption and energy_code:
+        if energy_code == EnergyType.ELECTRIC:
+            # 电：选到具体产线 → 该线标准；车间等其他口径 → 车间标准配置。
+            # ⚠ 不能拿「production.line 是否有值」当「用户选了线」：水 / 汽的焦点
+            #   通道在单产线车间里也会推出唯一的线（生产实测 2026-12-22）——
+            #   所以水的判定必须按能源类型分开，不能共用这个字段。
+            scope_line = (data.get("production") or {}).get("line")
+            if scope_line:
+                line_row = ProductionLine.objects.filter(line_code=scope_line).first()
+                std_val = STD.standard_for_line(line_row, EnergyType.ELECTRIC) if line_row else None
+                unit_consumption["standard"] = float(std_val) if std_val is not None else None
+            else:
+                std_val = STD.workshop_standard(EnergyType.ELECTRIC)
+                unit_consumption["standard"] = float(std_val) if std_val is not None else None
+        else:
+            # 水 / 汽（kg/标箱）：车间口径，无分线实测，标准只来自车间配置
+            std_val = STD.workshop_standard(energy_code)
             unit_consumption["standard"] = float(std_val) if std_val is not None else None
     data["cadence"] = slots.describe()
     data["serverDate"] = day.isoformat()
@@ -1785,6 +1799,18 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
                     }
                     for et in energies
                 ],
+                # v1.13.5：车间标准单耗（车间口径没有瓶型维度，按能源一行）
+                "workshopStandards": [
+                    {
+                        "energy": et.type_code,
+                        "name": et.type_name,
+                        "unit": {"ELECTRIC": "kWh/标箱"}.get(et.type_code, "kg/标箱"),
+                        "value": (lambda r: float(r.value) if r and r.value is not None else None)(
+                            WorkshopStandard.objects.filter(energy_type=et).first()
+                        ),
+                    }
+                    for et in energies
+                ],
                 "rows": rows,
             }
         )
@@ -1858,6 +1884,183 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
             energies,
         )
     return json_ok({"saved": len(pending), "row": rows[0] if rows else None})
+
+
+def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
+    """车间标准单耗（v1.13.5）—— 车间口径没有瓶型维度，按能源类型一行，可配置。
+
+    GET    返回三种能源的当前配置值（电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定）。
+    PUT    `{values: {ELECTRIC: "0.56", WATER: "9.86", STEAM: "0.22"}}`，
+           空串 / null 表示未标定；值即生效，大屏 / 计量页虚线随下一次查询刷新。
+    消费方：大屏与数据中心「车间目标」、计量页车间口径单耗图的标准虚线。
+    """
+    energies = list(EnergyType.objects.order_by("sort", "id"))
+    units = {"ELECTRIC": "kWh/标箱", "WATER": "kg/标箱", "STEAM": "kg/标箱"}
+
+    def _items() -> list[dict]:
+        rows = {r.energy_type_id: r for r in WorkshopStandard.objects.select_related("energy_type")}
+        return [
+            {
+                "energy": et.type_code,
+                "name": et.type_name,
+                "unit": units.get(et.type_code, ""),
+                "value": (lambda r: float(r.value) if r and r.value is not None else None)(rows.get(et.id)),
+            }
+            for et in energies
+        ]
+
+    if request.method == "GET":
+        return json_ok({"items": _items()})
+
+    if request.method != "PUT":
+        return json_err("仅支持 GET / PUT", 405)
+    body = _body(request)
+    raw_values = body.get("values")
+    if not isinstance(raw_values, dict):
+        return json_err("values 必须是对象（键为 ELECTRIC / WATER / STEAM）")
+    updated_by = str(body.get("updatedBy") or "admin")[:32]
+    pending: list[tuple[EnergyType, float | None]] = []
+    for et in energies:
+        raw = raw_values.get(et.type_code)
+        if raw in (None, "", "null"):
+            value = None
+        else:
+            try:
+                value = Decimal(str(raw))
+            except (InvalidOperation, ValueError):
+                return json_err(f"{et.type_name}的车间标准单耗必须是数字或留空")
+            if value < 0:
+                return json_err(f"{et.type_name}的车间标准单耗不能为负数")
+            value = float(value)
+        pending.append((et, value))
+    with transaction.atomic():
+        for et, value in pending:
+            WorkshopStandard.objects.update_or_create(
+                energy_type=et,
+                defaults={"value": value, "updated_by": updated_by},
+            )
+    return json_ok({"saved": len(pending), "items": _items()})
+
+
+def admin_report_daily(request: HttpRequest) -> JsonResponse:
+    """能源日报（v1.13.5）—— 按生产日逐日出一张「全厂能源用量表」。
+
+    每日一行，包含：
+      · 各产线的用电量 / 产量（标箱）/ 电单耗（kWh/标箱）——
+        线别电量含该线绑定瓶胚（吹瓶机）电表，即「线别 + 瓶胚小计」的单线部分；
+      · 线别用电小计 / 线别产量小计（六线之和）；
+      · 辅机用电小计（辅机 / 瓶胚 / 调配等辅助计量单元节点之和）；
+      · 全厂总用电（= 线别小计 + 辅机小计，`_workshop_scope_lines` 口径）、
+        全厂用水量（t）、全厂用汽量（t）、全厂产量（标箱）；
+      · 全厂电单耗（kWh/标箱）、水单耗（kg/标箱 = t×1000÷标箱）、汽单耗（kg/标箱）。
+
+    数据源 `S.period_rows`：已结算生产日读日汇总（含估算值），当日 / 未结算周期
+    自动现算——与数据中心同口径。`from` / `to` 为生产日开始日期（YYYY-MM-DD），
+    默认近 7 个生产日（含今天），单次最多 92 天。
+    """
+    now = datetime.now()
+    today = B.production_day(now)
+
+    def _parse(raw: str | None, default) -> object:
+        if not raw:
+            return default
+        try:
+            return datetime.strptime(raw.strip(), "%Y-%m-%d").date()
+        except ValueError:
+            return None
+
+    from_d = _parse(request.GET.get("from"), today - timedelta(days=6))
+    to_d = _parse(request.GET.get("to"), today)
+    if from_d is None or to_d is None:
+        return json_err("from / to 必须是 YYYY-MM-DD 格式的生产日开始日期")
+    if from_d > to_d:
+        return json_err("from 不能晚于 to")
+    if (to_d - from_d).days > 92:
+        return json_err("单次最多查询 92 天，请缩小范围")
+
+    days = [from_d + timedelta(days=i) for i in range((to_d - from_d).days + 1)]
+    keys = [d.isoformat() for d in days]
+    lines = list(ProductionLine.lines_qs().order_by("sort", "line_code"))
+    aux_nodes = list(
+        ProductionLine.objects.filter(node_type=ProductionLine.NODE_AUX).order_by("sort", "line_code")
+    )
+
+    ws_rows = S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_WORKSHOP, None, keys, now=now)
+    line_rows = {
+        ln.line_code: S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_LINE, ln, keys, now=now)
+        for ln in lines
+    }
+    aux_rows = {
+        aux.line_code: S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_LINE, aux, keys, now=now)
+        for aux in aux_nodes
+    }
+
+    def _num(v) -> float | None:
+        return float(v) if v is not None else None
+
+    def _div(a, b) -> float | None:
+        if a is None or b is None or float(b) <= 0:
+            return None
+        return round(float(a) / float(b), 3)
+
+    days_out: list[dict] = []
+    for d in days:
+        key = d.isoformat()
+        cells: dict[str, dict] = {}
+        kwh_parts: list[Decimal] = []
+        out_parts: list[Decimal] = []
+        for ln in lines:
+            r = line_rows[ln.line_code][key]
+            cells[ln.line_code] = {
+                "name": ln.line_name,
+                "kwh": _num(r.kwh),
+                "output": _num(r.output),
+                "unitKwh": _div(r.kwh, r.output),
+            }
+            # 小计口径：有值的行求和（B-563 同款，偏小值好过整列空白），全空才 None
+            if r.kwh is not None:
+                kwh_parts.append(r.kwh)
+            if r.output is not None:
+                out_parts.append(r.output)
+        aux_kwh_parts = [aux_rows[a.line_code][key].kwh for a in aux_nodes]
+        aux_kwh_parts = [v for v in aux_kwh_parts if v is not None]
+        ws = ws_rows[key]
+        days_out.append(
+            {
+                "day": key,
+                "lines": cells,
+                "lineKwhSubtotal": _num(sum(kwh_parts, Decimal(0))) if kwh_parts else None,
+                "lineOutputSubtotal": _num(sum(out_parts, Decimal(0))) if out_parts else None,
+                "auxKwh": _num(sum(aux_kwh_parts, Decimal(0))) if aux_kwh_parts else None,
+                "totalKwh": _num(ws.kwh),
+                "waterT": _num(ws.water_t),
+                "steamT": _num(ws.steam_t),
+                "totalOutput": _num(ws.output),
+                "totalUnitKwh": _div(ws.kwh, ws.output),
+                "waterUnitKg": (
+                    round(float(ws.water_t) * 1000 / float(ws.output), 3)
+                    if ws.water_t is not None and ws.output is not None and float(ws.output) > 0
+                    else None
+                ),
+                "steamUnitKg": (
+                    round(float(ws.steam_t) * 1000 / float(ws.output), 3)
+                    if ws.steam_t is not None and ws.output is not None and float(ws.output) > 0
+                    else None
+                ),
+                "quality": ws.quality,
+            }
+        )
+
+    return json_ok(
+        {
+            "from": from_d.isoformat(),
+            "to": to_d.isoformat(),
+            "lines": [{"code": ln.line_code, "name": ln.line_name} for ln in lines],
+            "days": days_out,
+            "note": "生产日 06:00—次日 06:00；单耗口径：电 kWh/标箱、水 / 汽 kg/标箱；"
+            "线别电量含该线瓶胚（吹瓶机）电表；当日为实时数，06:30 结算后与日汇总一致。",
+        }
+    )
 
 
 # ── 能源单价（独立于系统参数页）────────────────────────────────

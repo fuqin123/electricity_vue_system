@@ -536,6 +536,54 @@ export interface StandardUnitRow {
 }
 
 /** 新增/修改标准单耗时可选的组织节点 */
+export interface WorkshopStandardItem {
+  /** ELECTRIC / WATER / STEAM */
+  energy: string;
+  name: string;
+  /** 电 kWh/标箱，水 / 汽 kg/标箱 */
+  unit: string;
+  /** null = 未标定 */
+  value: number | null;
+}
+
+/** 能源日报的一行 = 一个生产日（06:00—次日 06:00）。 */
+export interface DailyEnergyReportRow {
+  day: string;
+  /** 产线编码 → 该线当日用电(kWh)/产量(标箱)/电单耗(kWh/标箱) */
+  lines: Record<string, { name: string; kwh: number | null; output: number | null; unitKwh: number | null }>;
+  /** 线别用电小计（六线之和，含各线瓶胚 / 吹瓶机电表） */
+  lineKwhSubtotal: number | null;
+  /** 线别产量小计（标箱） */
+  lineOutputSubtotal: number | null;
+  /** 辅机用电小计（辅机 / 瓶胚 / 调配等辅助计量单元节点之和，kWh） */
+  auxKwh: number | null;
+  /** 全厂总用电（= 线别小计 + 辅机小计） */
+  totalKwh: number | null;
+  /** 全厂用水量（t） */
+  waterT: number | null;
+  /** 全厂用汽量（t） */
+  steamT: number | null;
+  /** 全厂产量（标箱） */
+  totalOutput: number | null;
+  /** 全厂电单耗（kWh/标箱） */
+  totalUnitKwh: number | null;
+  /** 水单耗（kg/标箱 = t×1000÷标箱） */
+  waterUnitKg: number | null;
+  /** 汽单耗（kg/标箱） */
+  steamUnitKg: number | null;
+  quality: string;
+}
+
+/** 能源日报查询结果 */
+export interface DailyEnergyReport {
+  from: string;
+  to: string;
+  lines: { code: string; name: string }[];
+  days: DailyEnergyReportRow[];
+  note: string;
+}
+
+/** 新增/修改标准单耗时可选的组织节点 */
 export interface StandardUnitLineOption {
   code: string;
   name: string;

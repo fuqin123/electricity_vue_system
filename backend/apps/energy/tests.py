@@ -28,6 +28,7 @@ from apps.energy import api
 from apps.energy import auth as auth_service
 from apps.energy.models import (
     AdminLoginLog,
+    WorkshopStandard,
     AdminOperationLog,
     AdminUser,
     CostWaterDaily,
@@ -3525,6 +3526,8 @@ class StandardUnitTests(TestCase):
         )
 
     def test_零值保存但不参与目标(self):
+        # v1.13.5 起车间标准有迁移种子，本用例验证的是「线平均兜底」路径——先清配置
+        WorkshopStandard.objects.update(value=None)
         res = self._put("500ml", "0", "", "")
         self.assertEqual(res.status_code, 200)
         body = json.loads(self.client.get("/api/admin/standard-units").content)
@@ -5402,13 +5405,12 @@ class PlcProductionTests(TestCase):
         self.assertIn(10.0, [v for v in body["production"]["values"] if v is not None])
         self.assertTrue(body["unitConsumption"]["unit"].endswith("/标箱"))
 
-    def test_单耗图标准线只在选到产线时下发(self):
-        """v1.13.4：/api/energy/range 的 unitConsumption.standard —— 单耗图虚线数据源。
+    def test_单耗图标准线按口径下发(self):
+        """v1.13.4/5：/api/energy/range 的 unitConsumption.standard —— 单耗图虚线数据源。
 
-        口径（现场确认 2026-12-22）：**只在选到具体产线时**下发该线当前产品容量
-        （测试产品 500ml → 500ml）对应的电标准；车间合计等其他口径不下发——
-        车间的标准现场没有单独设置，拿各线平均冒充「车间标准」会误导。
-        未标定的线 → None，前端不画线。水 / 汽单耗是 kg 口径，不下发（无键）。
+        口径：选到具体产线 → 该线当前产品容量（测试产品 500ml → 500ml）对应的电标准；
+        车间合计等其他口径 → 「车间标准单耗」配置（迁移种子电=0.56；v1.13.4 时车间
+        尚无配置曾不下发，v1.13.5 配置可设后恢复下发）。未标定 → None，前端不画线。
         """
         StandardUnitConsumption.objects.create(
             line=self.line, energy_type=etype(), bottle_capacity="500ml", value=Decimal("8.5")
@@ -5427,9 +5429,11 @@ class PlcProductionTests(TestCase):
 
         res_all = self._api("get", "/api/energy/range", base)
         self.assertEqual(res_all.status_code, 200, res_all.content)
-        self.assertIsNone(
+        # v1.13.5 起车间标准可配置（迁移种子电=0.56），车间口径下发车间标准值
+        self.assertEqual(
             res_all.json()["unitConsumption"].get("standard"),
-            "车间合计等非选线口径不下发标准——车间标准现场未设置，各线平均会误导",
+            0.56,
+            "车间合计口径 → 车间标准单耗配置（种子 0.56）",
         )
 
         # 未标定的线 → None（前端不画线）；三段式产品同样按容量段解析
@@ -7171,3 +7175,199 @@ class AuditLogTests(TestCase):
         self.assertNotIn("top-secret", r.detail, "明文密码不得进入审计库")
         self.assertEqual(r.module, "编码映射")
         self.assertEqual(r.action, "新增")
+
+
+class WorkshopStandardTests(TestCase):
+    """v1.13.5：车间标准单耗 —— 车间口径没有瓶型维度，按能源一行，可配置。
+
+    口径：
+      · 优先读配置（电 kWh/标箱 0.56，水 / 汽 kg/标箱 9.86 / 0.22，迁移种子）；
+      · 电未配置退回旧行为 = 各线按当前瓶型标准的算术平均；水 / 汽未配置如实 None；
+      · range 接口车间口径下发配置值（虚线），选线口径仍是该线的电标准。
+    """
+
+    DAY = datetime(2026, 11, 20).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W901", line_name="标准一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws,
+            product="冰红茶 500ml",
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-WSTD", name="车间标准网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.meter = EnergyMeter.objects.create(
+            code="E-WSTD-01", name="车间标准电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+        )
+
+    def test_种子值已灌入且可改(self):
+        """迁移 0044 种子：电 0.56 / 水 9.86 / 汽 0.22（现场给定 2026-12-22）。"""
+        m = {r.energy_type.type_code: r.value for r in WorkshopStandard.objects.select_related("energy_type")}
+        self.assertEqual(float(m["ELECTRIC"]), 0.56)
+        self.assertEqual(float(m["WATER"]), 9.86)
+        self.assertEqual(float(m["STEAM"]), 0.22)
+
+    def test_workshop_standard_优先配置_电未配置退回线平均(self):
+        # 电：先造线标准 → 未配置车间标准时退回各线平均
+        StandardUnitConsumption.objects.create(
+            line=self.line, energy_type=etype(EnergyType.ELECTRIC), bottle_capacity="500ml",
+            value=Decimal("8.5"),
+        )
+        WorkshopStandard.objects.filter(energy_type__type_code=EnergyType.ELECTRIC).update(value=None)
+        self.assertEqual(STD.workshop_standard(EnergyType.ELECTRIC), 8.5, "电未配置 → 各线标准平均")
+        # 配置后优先配置值
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), defaults={"value": Decimal("0.56")}
+        )
+        self.assertEqual(STD.workshop_standard(EnergyType.ELECTRIC), 0.56)
+        # 水 / 汽：配置值直接用；未配置如实 None（先清掉迁移种子再断言）
+        WorkshopStandard.objects.filter(energy_type__type_code=EnergyType.WATER).update(value=None)
+        self.assertIsNone(STD.workshop_standard(EnergyType.WATER))
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.WATER), defaults={"value": Decimal("9.86")}
+        )
+        self.assertEqual(STD.workshop_standard(EnergyType.WATER), 9.86)
+
+    def test_range车间口径下发车间标准_含水电汽(self):
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), defaults={"value": Decimal("0.56")}
+        )
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.WATER), defaults={"value": Decimal("9.86")}
+        )
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.STEAM), defaults={"value": Decimal("0.22")}
+        )
+        client = Client()
+        base = {"date": self.DAY.isoformat(), "granularity": "hour", "workshop": "WS-CARB"}
+
+        for kind, expected in (("elec", 0.56), ("water", 9.86), ("steam", 0.22)):
+            res = client.get("/api/energy/range", {**base, "kind": kind})
+            self.assertEqual(res.status_code, 200, res.content)
+            uc = res.json()["unitConsumption"]
+            self.assertEqual(
+                uc.get("standard"), expected, f"{kind} 车间口径下发配置值"
+            )
+
+        # 选线口径仍是该线的电标准（按当前产品容量匹配），不受车间标准影响
+        StandardUnitConsumption.objects.create(
+            line=self.line, energy_type=etype(EnergyType.ELECTRIC), bottle_capacity="500ml",
+            value=Decimal("0.52"),
+        )
+        res = client.get(
+            "/api/energy/range",
+            {**base, "kind": "elec", "scope": "line", "line": self.line.line_code},
+        )
+        self.assertEqual(res.json()["unitConsumption"]["standard"], 0.52, "选线 → 线标准（500ml 配置 0.52）")
+
+
+class DailyEnergyReportTests(TestCase):
+    """v1.13.5：能源日报 —— 各线每日用电/产量/电单耗 + 线别小计（含瓶胚）
+    + 辅机小计 + 全厂总用电/水/汽/产量与电/水/汽单耗。
+
+    数据源 = `S.period_rows`（已结算日读日汇总），本用例用真实链路造数：
+    先灌 `energy_hourly`（24 桶），跑 `summarize_days` 生成日汇总行
+    （产线电力 + 辅机电力 + 车间水/汽），再灌 `production_hourly` 产量，
+    最后核对日报的每一个数。
+    """
+
+    DAY = datetime(2026, 11, 20).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line1 = ProductionLine.objects.create(
+            line_code="W951", line_name="日报一线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.line2 = ProductionLine.objects.create(
+            line_code="W952", line_name="日报二线", node_type=ProductionLine.NODE_LINE, parent=cls.ws
+        )
+        cls.aux = ProductionLine.objects.create(
+            line_code="W-AUX1", line_name="辅机单元", node_type=ProductionLine.NODE_AUX, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-REP", name="日报网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.m1 = EnergyMeter.objects.create(
+            code="E-REP-1", name="日报一线电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line1, gateway=cls.gw, unit="kWh",
+        )
+        cls.m2 = EnergyMeter.objects.create(
+            code="E-REP-2", name="日报二线电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line2, gateway=cls.gw, unit="kWh",
+        )
+        cls.ma = EnergyMeter.objects.create(
+            code="E-REP-A", name="日报辅机电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+        )
+        cls.mw = EnergyMeter.objects.create(
+            code="W-REP-1", name="日报水表", energy_type=etype(EnergyType.WATER),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+        cls.ms = EnergyMeter.objects.create(
+            code="S-REP-1", name="日报汽表", energy_type=etype(EnergyType.STEAM),
+            scope=EnergyMeter.SCOPE_WORKSHOP, line=cls.ws, gateway=cls.gw, unit="t",
+        )
+
+    @staticmethod
+    def _hourly(meter, day, per_bucket):
+        for i in range(24):
+            stat_date, stat_hour = B.hour_bucket(day, i)
+            EnergyHourly.objects.create(
+                meter=meter, line=meter.line, energy_type=meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal(str(per_bucket)), quality=EnergyHourly.Q_OK,
+            )
+
+    def test_日报数字全链路核对(self):
+        # 24 桶小时数据：一线 10/桶、二线 5/桶、辅机 2/桶、水 1/桶、汽 0.5/桶
+        self._hourly(self.m1, self.DAY, 10)
+        self._hourly(self.m2, self.DAY, 5)
+        self._hourly(self.ma, self.DAY, 2)
+        self._hourly(self.mw, self.DAY, 1)
+        self._hourly(self.ms, self.DAY, Decimal("0.5"))
+        S.summarize_days(self.DAY)  # 生成日汇总（产线电力 / 辅机电力 / 车间水汽）
+        # 产量：一线前 6 桶各 20 标箱、二线前 6 桶各 10 标箱
+        for i in range(6):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, i)
+            ProductionHourly.objects.create(
+                line=self.line1, stat_date=stat_date, stat_hour=stat_hour,
+                output=Decimal("20"), quality=ProductionHourly.Q_OK, source=ProductionHourly.SOURCE_PLC,
+            )
+            ProductionHourly.objects.create(
+                line=self.line2, stat_date=stat_date, stat_hour=stat_hour,
+                output=Decimal("10"), quality=ProductionHourly.Q_OK, source=ProductionHourly.SOURCE_PLC,
+            )
+
+        res = Client().get(
+            "/api/admin/report/daily-energy",
+            {"from": self.DAY.isoformat(), "to": self.DAY.isoformat()},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(len(body["days"]), 1)
+        row = body["days"][0]
+        self.assertEqual(row["lines"]["W951"]["kwh"], 240.0)
+        self.assertEqual(row["lines"]["W951"]["output"], 120.0)
+        self.assertEqual(row["lines"]["W951"]["unitKwh"], 2.0, "240kWh ÷ 120标箱 = 2.0")
+        self.assertEqual(row["lines"]["W952"]["kwh"], 120.0)
+        self.assertEqual(row["lineKwhSubtotal"], 360.0, "线别小计 = 六线之和（含各线瓶胚电表）")
+        self.assertEqual(row["lineOutputSubtotal"], 180.0)
+        self.assertEqual(row["auxKwh"], 48.0, "辅机小计 = 辅助计量单元节点日行之和")
+        self.assertEqual(row["totalKwh"], 408.0, "全厂总用电 = 线别小计 + 辅机小计")
+        self.assertEqual(row["waterT"], 24.0)
+        self.assertEqual(row["steamT"], 12.0)
+        self.assertEqual(row["totalOutput"], 180.0)
+        self.assertEqual(row["totalUnitKwh"], 2.267, "408 ÷ 180")
+        self.assertEqual(row["waterUnitKg"], 133.333, "24t×1000 ÷ 180标箱")
+        self.assertEqual(row["steamUnitKg"], 66.667, "12t×1000 ÷ 180标箱")
+
+    def test_日报参数校验(self):
+        c = Client()
+        res = c.get("/api/admin/report/daily-energy", {"from": "2026-11-20", "to": "2026-11-19"})
+        self.assertEqual(res.status_code, 400)
+        res = c.get("/api/admin/report/daily-energy", {"from": "2026-01-01", "to": "2026-12-31"})
+        self.assertEqual(res.status_code, 400, "单次最多 92 天")

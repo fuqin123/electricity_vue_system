@@ -1067,6 +1067,37 @@ class StandardUnitConsumption(models.Model):
         return f"{self.line.line_code} {self.bottle_capacity or '-'} {self.energy_type.type_code}={self.value}"
 
 
+class WorkshopStandard(models.Model):
+    """车间标准单耗（v1.13.5）—— 车间口径没有瓶型维度，按能源类型一行。
+
+    与产线 × 瓶型的 `StandardUnitConsumption` 互补。消费方：
+      · 大屏 / 数据中心的「车间目标」电单耗（`standards.workshop_standard`，
+        未配置时电退回各线标准平均的旧行为，水 / 汽如实缺数）；
+      · 计量页车间口径单耗图的标准虚线（`/api/energy/range` 下发）。
+    单位与单耗口径一致：电 kWh/标箱，水 / 汽 kg/标箱（v1.8.8 起 kg/箱 口径）。
+    NULL / 0 = 未标定；修改即生效，无需重启。
+    """
+
+    energy_type = models.OneToOneField(
+        EnergyType, on_delete=models.PROTECT, related_name="workshop_standard", verbose_name="能源类型"
+    )
+    value = models.DecimalField(
+        "车间标准单耗", max_digits=14, decimal_places=4, null=True, blank=True,
+        help_text="电 kWh/标箱，水 / 汽 kg/标箱；NULL / 0 = 未标定",
+    )
+    updated_at = models.DateTimeField("更新时间", auto_now=True)
+    updated_by = models.CharField("更新人", max_length=32, blank=True, default="")
+
+    class Meta:
+        db_table = "energy_workshop_standard"
+        ordering = ["energy_type__sort"]
+        verbose_name = "车间标准单耗"
+        verbose_name_plural = "车间标准单耗"
+
+    def __str__(self) -> str:
+        return f"车间标准 {self.energy_type.type_code}={self.value}"
+
+
 class EnergyReviewLog(models.Model):
     """异常时段人工复核的每日执行记录（幂等标记 + 审计）。
 

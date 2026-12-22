@@ -71,10 +71,12 @@ import type {
   CapacityCodeRow,
   InCountCodeRow,
   VarietyCodeRow,
+  DailyEnergyReport,
   EnergyPriceRow,
   ReportTemplate,
   StandardUnitOptions,
   StandardUnitRow,
+  WorkshopStandardItem,
   SysMenu,
   SysParam,
   SysRole,
@@ -667,6 +669,34 @@ export const adminApi = {
     if (!useApi('admin.standardUnits')) return delay({ deleted: 0 }, 180);
     const qs = new URLSearchParams({ line, capacity: bottleCapacity }).toString();
     return request<{ deleted: number }>(`/api/admin/standard-units?${qs}`, { method: 'DELETE' });
+  },
+  /**
+   * v1.13.5：车间标准单耗（车间口径没有瓶型维度，按能源一行）。
+   * 电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定。大屏「车间目标」与
+   * 计量页车间口径单耗图的标准虚线都读这里。
+   */
+  async getWorkshopStandardUnits(): Promise<{ items: WorkshopStandardItem[] }> {
+    return request<{ items: WorkshopStandardItem[] }>('/api/admin/standard-units/workshop');
+  },
+  async saveWorkshopStandardUnits(
+    values: Record<string, string | number | null>,
+    updatedBy = 'admin'
+  ): Promise<{ saved: number; items: WorkshopStandardItem[] }> {
+    return request<{ saved: number; items: WorkshopStandardItem[] }>(
+      '/api/admin/standard-units/workshop',
+      { method: 'PUT', body: JSON.stringify({ values, updatedBy }) }
+    );
+  },
+  /**
+   * v1.13.5：能源日报 —— 按生产日逐日：各线用电/产量/电单耗 + 线别小计（含瓶胚）
+   * + 辅机小计 + 全厂总用电/水/汽/产量与电/水/汽单耗。from/to 为生产日开始日期。
+   */
+  async getDailyEnergyReport(
+    query: { from: string; to: string }
+  ): Promise<DailyEnergyReport> {
+    return request<DailyEnergyReport>('/api/admin/report/daily-energy', {
+      params: query as Record<string, string>
+    });
   },
   /** 能源单价（能源配置管理 → 能源单价） */
   async getEnergyPrices(): Promise<{ items: EnergyPriceRow[] }> {

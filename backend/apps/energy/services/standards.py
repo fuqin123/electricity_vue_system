@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from ..models import EnergyType, ProductionLine, StandardUnitConsumption
+from ..models import EnergyType, ProductionLine, StandardUnitConsumption, WorkshopStandard
 
 _CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|mL|ML|l|L)\b")
 #: v1.13.3 三段式「品相/容量/入数」的第 2 段（容量可带单位也可不带）
@@ -60,11 +60,38 @@ def standard_for_line(
     return row.value if row is not None else None
 
 
-def workshop_standard() -> float | None:
-    """车间目标电单耗：每条线取当前瓶型标准后的算术平均；未标定为 None。"""
+def workshop_standard(energy_code: str = EnergyType.ELECTRIC) -> float | None:
+    """车间标准单耗（v1.13.5）：优先读「车间标准单耗」配置（按能源一行）。
+
+    电（kWh/标箱）未配置时退回旧行为 = 各线按当前瓶型标准的算术平均；
+    水 / 汽（kg/标箱）没有分线实测，未配置时如实返回 None。
+    配置值 NULL / 0 视为未标定。
+    """
+    row = WorkshopStandard.objects.filter(energy_type__type_code=energy_code).first()
+    if row is not None and row.value is not None and row.value > 0:
+        return float(row.value)
+    if energy_code == EnergyType.ELECTRIC:
+        return _line_average_standard()
+    return None
+
+
+def _line_average_standard() -> float | None:
+    """旧行为兜底：每条线取当前瓶型标准后的算术平均；一条都没标定为 None。"""
     values: list[float] = []
     for line in ProductionLine.active_lines_qs():
         value = standard_for_line(line)
         if value is not None:
             values.append(float(value))
     return round(sum(values) / len(values), 2) if values else None
+
+
+def workshop_standard_map() -> dict[str, float | None]:
+    """一次取全三种能源的车间标准（range 接口 / 报表头用），缺配置为 None。"""
+    out = {code: None for code in (EnergyType.ELECTRIC, EnergyType.WATER, EnergyType.STEAM)}
+    for row in WorkshopStandard.objects.select_related("energy_type"):
+        if row.value is not None and row.value > 0:
+            out[row.energy_type.type_code] = float(row.value)
+    # 电未配置时保持旧行为（各线平均），水 / 汽如实 None
+    if out.get(EnergyType.ELECTRIC) is None:
+        out[EnergyType.ELECTRIC] = _line_average_standard()
+    return out

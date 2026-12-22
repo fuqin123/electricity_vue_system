@@ -14,7 +14,8 @@ import {
   adminApi,
   type StandardUnitLineOption,
   type StandardUnitOptions,
-  type StandardUnitRow
+  type StandardUnitRow,
+  type WorkshopStandardItem
 } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 
@@ -24,6 +25,52 @@ const loading = ref(false);
 const saving = ref(false);
 
 const filters = reactive({ workshop: '', line: '', capacity: '' });
+
+/* ── 车间标准单耗（v1.13.5）：车间口径没有瓶型维度，按能源一行，可配置 ── */
+const wsItems = ref<WorkshopStandardItem[]>([]);
+const wsValues = reactive({ ELECTRIC: '', WATER: '', STEAM: '' } as Record<string, string>);
+const wsSaving = ref(false);
+
+function fillWsValues(items: WorkshopStandardItem[]) {
+  wsItems.value = items;
+  for (const it of items) {
+    wsValues[it.energy] = it.value === null ? '' : String(it.value);
+  }
+}
+
+function loadWorkshopStandards() {
+  adminApi
+    .getWorkshopStandardUnits()
+    .then((data) => fillWsValues(data.items))
+    .catch((e: Error) => ElMessage.error(e.message));
+}
+
+async function saveWorkshop() {
+  const values: Record<string, string | null> = {};
+  for (const it of wsItems.value) {
+    const raw = (wsValues[it.energy] ?? '').trim();
+    if (raw === '') {
+      values[it.energy] = null;
+      continue;
+    }
+    const num = Number(raw);
+    if (!Number.isFinite(num) || num < 0) {
+      ElMessage.warning(`车间${it.name}标准单耗必须是非负数字或留空`);
+      return;
+    }
+    values[it.energy] = raw;
+  }
+  wsSaving.value = true;
+  try {
+    const data = await adminApi.saveWorkshopStandardUnits(values);
+    fillWsValues(data.items);
+    ElMessage.success('车间标准单耗已保存，图表与目标线即时生效');
+  } catch (e) {
+    ElMessage.error((e as Error).message);
+  } finally {
+    wsSaving.value = false;
+  }
+}
 
 const lineOptions = computed(() =>
   filters.workshop
@@ -168,6 +215,7 @@ async function remove(row: StandardUnitRow) {
 
 onMounted(() => {
   load();
+  loadWorkshopStandards();
 });
 </script>
 
@@ -187,6 +235,27 @@ onMounted(() => {
       title="标准单耗配置"
       description="一行对应「产线 + 瓶型容量」。单耗为 0 或未配置时显示 -，不会画成 0 目标线。水/汽目前只有车间总表，分线标准仅作为后续分线计量配置，不代表已有分线实测。"
     />
+
+    <el-card shadow="never" class="mb-16">
+      <template #header>
+        <div class="ws-head">
+          <span>车间标准单耗</span>
+          <span class="ws-hint">车间口径没有瓶型维度，按能源一行；大屏「车间目标」与计量页车间口径的标准虚线读这里</span>
+        </div>
+      </template>
+      <div class="ws-row">
+        <div v-for="it in wsItems" :key="it.energy" class="ws-item">
+          <span class="ws-label">{{ it.name }}标准单耗（{{ it.unit }}）</span>
+          <el-input
+            v-model="wsValues[it.energy]"
+            :placeholder="it.value === null ? '未标定' : String(it.value)"
+            clearable
+            style="width: 160px"
+          />
+        </div>
+        <el-button type="primary" :loading="wsSaving" @click="saveWorkshop">保存车间标准</el-button>
+      </div>
+    </el-card>
 
     <el-card shadow="never">
       <div class="filters">
@@ -330,6 +399,11 @@ onMounted(() => {
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
+.ws-head { display: flex; align-items: baseline; gap: 12px; }
+.ws-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.ws-row { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
+.ws-item { display: flex; align-items: center; gap: 8px; }
+.ws-label { font-size: 13px; color: var(--el-text-color-regular); }
 .filters {
   display: flex;
   align-items: center;

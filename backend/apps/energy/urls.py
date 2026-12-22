@@ -117,6 +117,10 @@ _ADMIN_ROUTES = [
     # 日志管理（v1.13.4）：登录日志 / 操作审计日志（此前页面走演示数据）
     ("logs/operation", auth.admin_operation_logs, "admin-logs-operation"),
     ("logs/login", auth.admin_login_logs, "admin-logs-login"),
+    # 车间标准单耗（v1.13.5）：车间口径没有瓶型维度，按能源一行，可配置
+    ("standard-units/workshop", api.admin_workshop_standards, "admin-workshop-standards"),
+    # 能源日报（v1.13.5）：各线每日用量/产量/单耗 + 线别小计 + 辅机小计 + 全厂合计
+    ("report/daily-energy", api.admin_report_daily, "admin-report-daily"),
 ]
 
 #: 后台配置组（挂在 /api/admin/ 下）
