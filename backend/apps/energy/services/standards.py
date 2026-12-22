@@ -8,11 +8,29 @@ from decimal import Decimal
 from ..models import EnergyType, ProductionLine, StandardUnitConsumption
 
 _CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|mL|ML|l|L)\b")
+#: v1.13.3 三段式「品相/容量/入数」的第 2 段（容量可带单位也可不带）
+_SLASH_CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|mL|ML|l|L)?")
 
 
 def capacity_from_product(product: str | None) -> str:
-    """从「冰红茶 500ml」提取「500ml」；没有容量信息时返回空串。"""
-    match = _CAPACITY_RE.search(product or "")
+    """提取瓶型容量，统一带单位返回（如「500ml」）；没有容量信息时返回空串。
+
+    兼容三种历史格式：
+      · v1.13.3 起「品相/容量/入数」三段式（如 百事/500/24）—— 取第 2 段，
+        不带单位时补 ml（容量编码本身就是 ml 值）；
+      · v1.9.1 的「品相 容量」（如 百事 500，空格两段式）—— 没有单位信息，
+        正则不命中，仍返回空串（与旧口径一致，等下一轮采集写出三段式即自愈）；
+      · 更早的「品相 容量ml」（如 冰红茶 500ml）—— 按原正则在全文里找。
+    """
+    text = (product or "").strip()
+    parts = text.split("/")
+    if len(parts) >= 2:
+        match = _SLASH_CAPACITY_RE.fullmatch(parts[1].strip())
+        if match:
+            number, unit = match.group(1), (match.group(2) or "ml").lower()
+            return f"{number}{'ml' if unit == 'ml' else 'L'}"
+        return ""
+    match = _CAPACITY_RE.search(text)
     if not match:
         return ""
     number, unit = match.group(1), match.group(2).lower()

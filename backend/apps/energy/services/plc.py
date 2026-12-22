@@ -471,11 +471,13 @@ def collect_device(
                 row.note = f"PLC {device.code} 标箱"
                 row.save(update_fields=["output", "quality", "source", "note", "updated_at"])
 
-            # 产线主数据「当前产品」= 品相 + 容量；不依赖标准入数是否配置，
-            # 避免映射不完整时产品名也一直停在旧值。
+            # 产线主数据「当前产品」= 品相/容量/实际入数 三段式（v1.13.3，现场要求
+            # 三段都要显示：百事/500/24）。入数映射缺失时以「-」占位，缺哪一段
+            # 一眼可见；不依赖标准入数是否配置，避免映射不完整时产品名停在旧值。
             if variety is not None and capacity is not None:
+                in_part = actual_in if actual_in is not None else "-"
                 ProductionLine.objects.filter(pk=line_id).update(
-                    product=f"{variety.name} {capacity.capacity_ml}"
+                    product=f"{variety.name}/{capacity.capacity_ml}/{in_part}"
                 )
             written += 1
 

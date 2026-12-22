@@ -74,6 +74,7 @@ from apps.energy.services import feishu_alerts as feishu_alerts_service
 from apps.energy.services import plc as plc_service
 from apps.energy.services import ranges, registry, slots
 from apps.energy.services import summary as S
+from apps.energy.services import standards as STD
 from apps.energy.services.aggregate import aggregate_hour, compute_hour, current_hour_usage
 from apps.energy.services.snapshot import build_line, build_overview
 from eep import conf
@@ -3547,6 +3548,33 @@ class StandardUnitTests(TestCase):
         data = build_line(self.line, datetime(2026, 10, 22, 10, 30))
         self.assertEqual(data["standardUnitKwh"], 9.0)
 
+    def test_当前产品三段式能解析出瓶型容量(self):
+        """v1.13.3：「品相/容量/入数」三段式（百事/500/24）要能解析出 500ml。
+
+        标准单耗按瓶型匹配依赖 capacity_from_product；产品格式改三段式后
+        解析必须跟上——容量段不带单位时补 ml（容量编码本身就是 ml 值），
+        与「冰红茶 500ml」旧格式并存。
+        """
+        cases = {
+            "百事/500/24": "500ml",
+            "百事/500ml/24": "500ml",
+            "百事/500": "500ml",
+            "冰红茶 500ml": "500ml",  # 更早的旧格式，保持兼容
+            "百事 500": "",  # v1.9.1 的两段式无单位信息，与旧口径一致返回空
+            "": "",
+            "百事/可乐": "",
+        }
+        for product, expected in cases.items():
+            self.assertEqual(STD.capacity_from_product(product), expected, f"product={product!r}")
+
+        # 端到端：三段式产品 + 550ml 标准 → 按瓶型匹配（而不是退回第一条）
+        self._put("500ml", "8.5")
+        self._put("550ml", "9.0")
+        self.line.product = "百事/550/24"
+        self.line.save(update_fields=["product"])
+        data = build_line(self.line, datetime(2026, 10, 22, 10, 30))
+        self.assertEqual(data["standardUnitKwh"], 9.0, "三段式产品应能按容量段匹配标准")
+
 
 class EnergyPriceTests(TestCase):
     """v1.7.0：能源单价独立成一页，并从系统参数页移出。"""
@@ -4959,7 +4987,7 @@ class PlcProductionTests(TestCase):
             "页面显示产量取标箱数",
         )
         self.line.refresh_from_db()
-        self.assertEqual(self.line.product, "百事 300", "产线当前产品 = 品相 + 容量")
+        self.assertEqual(self.line.product, "百事/300/24", "产线当前产品 = 品相/容量/实际入数 三段式")
 
     def test_编码2映射七喜500入数8时按标准入数15换算标箱(self):
         """现场口径：品相 2=七喜、容量 2=500ml、入数 2=8，296 箱 → 296×8÷15=158 标箱。"""
@@ -5001,7 +5029,7 @@ class PlcProductionTests(TestCase):
             Decimal("158"),
         )
         self.line.refresh_from_db()
-        self.assertEqual(self.line.product, "七喜 500")
+        self.assertEqual(self.line.product, "七喜/500/8", "产线当前产品 = 品相/容量/实际入数 三段式")
 
     def test_10分钟实时采集独立基准并回写VD200与VD204(self):
         """实时采集不碰小时基准，写实时表；VD200 写滚动 1 小时差值、VD204 写 10 分钟差值。"""
@@ -5297,7 +5325,25 @@ class PlcProductionTests(TestCase):
             Decimal("0"),
         )
         self.line.refresh_from_db()
-        self.assertEqual(self.line.product, "百事 300", "标准入数缺失时当前产品仍应更新")
+        self.assertEqual(self.line.product, "百事/300/24", "标准入数缺失时当前产品仍应更新（入数段照常显示）")
+
+    def test_入数映射缺失时当前产品入数段以减号占位(self):
+        """v1.13.3：三段式「品相/容量/入数」在入数映射缺失时用「-」占位。
+
+        现场要求品相 / 容量 / 入数三段都要显示；入数编码映射没配时不能
+        悄悄退回两段式（缺哪一段要一眼可见），品相 + 容量有值就照常更新。
+        """
+        InCountCode.objects.filter(code=0).update(enabled=False)
+        t1 = datetime(2026, 11, 20, 10, 0, 0)
+        plc_service.collect_device(self.device, now=t1, force_simulated=True)
+        plc_service.collect_device(self.device, now=t1 + timedelta(hours=1), force_simulated=True)
+
+        self.line.refresh_from_db()
+        self.assertEqual(self.line.product, "百事/300/-", "入数映射缺失时第三段以「-」占位")
+        case_row = ProductionCaseHourly.objects.get(
+            line=self.line, stat_date=t1.date(), stat_hour=10
+        )
+        self.assertIn("入数", case_row.note, "映射不完整的说明仍要指出缺的是入数")
 
     def test_编码映射接口CRUD(self):
         created = self._api(

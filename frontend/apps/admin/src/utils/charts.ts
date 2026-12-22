@@ -210,14 +210,14 @@ export function unitKwhCompareOption(
         if (std === null || std === undefined) {
           return (
             `<b style="color:${C.text}">${d.name}</b><br>` +
-            `单位电耗：<b>${d.value.toFixed(3)}</b> kWh/千瓶<br>` +
+            `单位电耗：<b>${d.value.toFixed(3)}</b> kWh/标箱<br>` +
             `标准单耗未标定（后台「能源配置管理 → 标准单耗配置」维护）`
           );
         }
         const diff = ((d.value - std) / std) * 100;
         return (
           `<b style="color:${C.text}">${d.name}</b><br>` +
-          `单位电耗：<b>${d.value.toFixed(3)}</b> kWh/千瓶<br>` +
+          `单位电耗：<b>${d.value.toFixed(3)}</b> kWh/标箱<br>` +
           `标准 ${std.toFixed(3)} · 偏离 <b style="color:${diff > 0 ? C.red : C.green}">${diff > 0 ? "+" : ""}${diff.toFixed(3)}%</b>`
         );
       },

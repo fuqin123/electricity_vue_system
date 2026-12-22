@@ -460,7 +460,7 @@ async function exportCsv() {
       <div class="card">
         <div class="card__head">
           <h3 class="card__title">各产线单位电耗对标</h3>
-          <span class="card__extra">{{ overview?.targetUnitKwh == null ? '标准未标定' : `车间目标 ${overview.targetUnitKwh.toFixed(3)} kWh/千瓶` }}</span>
+          <span class="card__extra">{{ overview?.targetUnitKwh == null ? '标准未标定' : `车间目标 ${overview.targetUnitKwh.toFixed(3)} kWh/标箱` }}</span>
         </div>
         <ChartPanel v-if="!loading" title="" :option="compareOption" :height="260" class="chart-inner" />
         <el-skeleton v-else :rows="5" animated />
