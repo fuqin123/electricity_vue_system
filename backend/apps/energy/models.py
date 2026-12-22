@@ -2061,3 +2061,59 @@ class AdminRoleMenu(models.Model):
         ]
         verbose_name = "角色可见菜单"
         verbose_name_plural = "角色可见菜单"
+
+
+class AdminLoginLog(models.Model):
+    """后台登录日志（v1.13.4）—— 谁、何时、从哪台机器、成功还是失败。
+
+    写入点只有三处：登录成功 / 登录失败（`auth.login`）与退出登录（`auth.logout`）。
+    失败原因统一一句话（不区分「无此账号 / 密码错 / 已停用」，与登录接口同一口径，
+    不给探测留口子）。日志只追加、不提供修改与删除接口（审计要求，见日志管理页）。
+    """
+
+    username = models.CharField("用户名", max_length=64, blank=True)
+    result = models.CharField("结果", max_length=10, choices=[("success", "成功"), ("failed", "失败")])
+    message = models.CharField("说明", max_length=200, blank=True)
+    ip = models.GenericIPAddressField("来源 IP", null=True, blank=True)
+    ua = models.CharField("User-Agent", max_length=255, blank=True)
+    created_at = models.DateTimeField("时间", auto_now_add=True)
+
+    class Meta:
+        db_table = "admin_login_log"
+        ordering = ["-id"]
+        verbose_name = "后台登录日志"
+        verbose_name_plural = "后台登录日志"
+
+
+class AdminOperationLog(models.Model):
+    """后台操作审计日志（v1.13.4）—— /api/admin/* 写操作的全量留痕。
+
+    由 `AdminAuthMiddleware` 在响应后写入（尽力而为：审计失败只记 warning，
+    绝不影响业务请求本身）。口径：
+
+    · 只记写方法（POST/PUT/PATCH/DELETE），GET 不记（查询不算「操作」）；
+    · 401（无/坏令牌）与 403（viewer 写保护）的**失败尝试也记**——审计恰恰
+      最需要「谁在越权尝试」，只记成功等于只拍了正面；
+    · 模块 / 操作类型 / 操作对象从请求路径推导，请求体摘要截断存 `detail`
+      （password / token 字段脱敏）；
+    · 只追加、不提供修改与删除接口（页面文案「审计日志仅可追加」的落地）。
+    """
+
+    username = models.CharField("操作人", max_length=64, blank=True)
+    method = models.CharField("HTTP 方法", max_length=10)
+    path = models.CharField("请求路径", max_length=200)
+    module = models.CharField("所属模块", max_length=32, blank=True)
+    action = models.CharField("操作类型", max_length=20, blank=True)
+    target = models.CharField("操作对象", max_length=200, blank=True)
+    detail = models.TextField("请求体摘要", blank=True)
+    status_code = models.PositiveSmallIntegerField("响应码", default=0)
+    result = models.CharField("结果", max_length=10, choices=[("success", "成功"), ("failed", "失败")])
+    ip = models.GenericIPAddressField("来源 IP", null=True, blank=True)
+    ua = models.CharField("User-Agent", max_length=255, blank=True)
+    created_at = models.DateTimeField("时间", auto_now_add=True)
+
+    class Meta:
+        db_table = "admin_operation_log"
+        ordering = ["-id"]
+        verbose_name = "后台操作审计日志"
+        verbose_name_plural = "后台操作审计日志"

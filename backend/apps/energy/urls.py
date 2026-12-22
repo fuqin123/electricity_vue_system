@@ -114,6 +114,9 @@ _ADMIN_ROUTES = [
     ("product-codes", production_api.admin_product_codes, "admin-product-codes"),
     ("product-codes/create", production_api.admin_product_code_create, "admin-product-code-create"),
     ("product-codes/<str:kind>/<int:pk>", production_api.admin_product_code_detail, "admin-product-code-detail"),
+    # 日志管理（v1.13.4）：登录日志 / 操作审计日志（此前页面走演示数据）
+    ("logs/operation", auth.admin_operation_logs, "admin-logs-operation"),
+    ("logs/login", auth.admin_login_logs, "admin-logs-login"),
 ]
 
 #: 后台配置组（挂在 /api/admin/ 下）

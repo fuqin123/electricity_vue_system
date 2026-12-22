@@ -1,7 +1,9 @@
 <script setup lang="ts">
 /**
  * LoginLogView —— 登录日志
- * 登录来源、终端与失败原因。连续失败会被判定为暴力破解并短期锁定。
+ * 登录来源、终端与失败原因，由后端 auth.login / auth.logout 在每次登录、
+ * 登出（含失败尝试）时写入 admin_login_log（v1.13.4 起为真实数据）。
+ * ⚠ 连续失败锁定（暴力破解防护）尚未实现，此处如实留痕、不假装已拦截。
  */
 import { computed, ref } from 'vue';
 import { adminApi } from '@eep/shared';

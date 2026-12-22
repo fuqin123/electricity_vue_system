@@ -157,12 +157,11 @@ export const dataConfig = {
    */
   mockOnly: [
     // 'auth' 已接真实登录（v1.10.0）；'admin.users' / 'admin.roles' 已接真实
-    // 账号与角色菜单权限（v1.11.0）
+    // 账号与角色菜单权限（v1.11.0）；'admin.logs.operation' / 'admin.logs.login'
+    // 已接真实审计与登录日志（v1.13.4）
 
     'admin.menus',
     'admin.dicts',
-    'admin.logs.operation',
-    'admin.logs.login',
     'admin.reports'
   ] as string[],
 

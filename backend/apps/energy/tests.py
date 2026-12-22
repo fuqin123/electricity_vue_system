@@ -27,6 +27,8 @@ from apps.energy.management.commands.ingest_production import write_production
 from apps.energy import api
 from apps.energy import auth as auth_service
 from apps.energy.models import (
+    AdminLoginLog,
+    AdminOperationLog,
     AdminUser,
     CostWaterDaily,
     EnergyAlarm,
@@ -6996,3 +6998,176 @@ class CodeMapLineTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(res.status_code, 200, res.content)
+
+
+@override_settings(EEP_AUTH_ENABLED=True)
+class AuditLogTests(TestCase):
+    """v1.13.4：操作审计日志与登录日志 —— 日志管理两页接真实数据的后端。
+
+    口径：
+      · 登录 / 登出（含失败尝试）由 auth.login / auth.logout 写 admin_login_log；
+      · /api/admin/* 的写方法全量留 admin_operation_log（由 AdminAuthMiddleware
+        在响应后写），401 匿名尝试与 403 viewer 越权尝试同样留失败审计；
+      · 审计只追加：没有修改 / 删除接口，查询接口仅要求有效令牌。
+    """
+
+    ADMIN = {"username": "root", "password": "S3cret-pw", "role": "super_admin"}
+    VIEWER = {"username": "watcher", "password": "View-pw-1", "role": "viewer"}
+
+    @classmethod
+    def setUpTestData(cls):
+        from django.contrib.auth.hashers import make_password
+
+        cls.admin = AdminUser.objects.create(
+            username=cls.ADMIN["username"],
+            password_hash=make_password(cls.ADMIN["password"]),
+            role=cls.ADMIN["role"],
+        )
+        cls.viewer = AdminUser.objects.create(
+            username=cls.VIEWER["username"],
+            password_hash=make_password(cls.VIEWER["password"]),
+            role=cls.VIEWER["role"],
+        )
+        cls.param = SystemParam.objects.create(
+            key="audit.test", name="审计测试参数", value=Decimal("1"), group="测试"
+        )
+
+    def _login(self, account: dict) -> str:
+        res = Client().post(
+            "/api/auth/login",
+            data=json.dumps({"username": account["username"], "password": account["password"]}),
+            content_type="application/json",
+            HTTP_USER_AGENT="Mozilla/5.0 (Windows NT 10.0) Chrome/120.0",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        return res.json()["token"]
+
+    def test_登录成功失败登出都留登录日志(self):
+        c = Client()
+        # 成功
+        c.post(
+            "/api/auth/login",
+            data=json.dumps({"username": self.ADMIN["username"], "password": self.ADMIN["password"]}),
+            content_type="application/json",
+            HTTP_USER_AGENT="Mozilla/5.0 (Windows NT 10.0) Chrome/120.0 Safari/536",
+        )
+        # 失败（密码错）
+        c.post(
+            "/api/auth/login",
+            data=json.dumps({"username": "ghost", "password": "whatever"}),
+            content_type="application/json",
+        )
+        # 登出（带令牌，能记到用户名）。令牌用 issue_token 直发，
+        # 不再走一次登录接口 —— 否则这里会多出一条成功登录日志。
+        token, _expires = auth_service.issue_token(self.admin)
+        c.post("/api/auth/logout", HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        rows = list(AdminLoginLog.objects.order_by("id"))
+        self.assertEqual([r.result for r in rows], ["success", "failed", "success"])
+        self.assertEqual(rows[0].message, "登录成功")
+        self.assertEqual(rows[1].username, "ghost")
+        self.assertEqual(rows[1].message, "用户名或密码错误，或账号已停用")
+        self.assertEqual(rows[2].username, self.ADMIN["username"])
+        self.assertEqual(rows[2].message, "退出登录")
+
+        # 查询接口：UA 解析（浏览器 / 操作系统）与内网位置。
+        # ⚠ 上面的登出已把 token 吊销，查询要用新令牌
+        qtoken, _exp = auth_service.issue_token(self.admin)
+        res = Client().get("/api/admin/logs/login", {"result": "failed"}, HTTP_AUTHORIZATION=f"Bearer {qtoken}")
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["total"], 1, "result=failed 只剩密码错那一条")
+        row = body["list"][0]
+        self.assertEqual(row["username"], "ghost")
+        self.assertEqual(row["browser"], "其他", "失败的请求没带 UA，如实标「其他」")
+        self.assertEqual(row["location"], "内网", "测试客户端 127.0.0.1 属内网")
+
+        # 列表新→旧，最新一条是无 UA 的登出；按关键字命中「登录成功」那条验 UA 解析
+        res2 = Client().get(
+            "/api/admin/logs/login", {"keyword": "登录成功"}, HTTP_AUTHORIZATION=f"Bearer {qtoken}"
+        )
+        first = res2.json()["list"][0]
+        self.assertEqual((first["browser"], first["os"]), ("Chrome", "Windows"))
+
+    def test_写操作全量留审计且查询接口可筛选(self):
+        token = self._login(self.ADMIN)
+        c = Client()
+        res = c.put(
+            f"/api/admin/params/{self.param.pk}",
+            data=json.dumps({"value": "2.5", "updatedBy": "root"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+
+        rows = AdminOperationLog.objects.all()
+        self.assertEqual(rows.count(), 1)
+        r = rows.first()
+        self.assertEqual(r.username, "root")
+        self.assertEqual(r.method, "PUT")
+        self.assertEqual(r.module, "系统参数")
+        self.assertEqual(r.action, "修改")
+        self.assertIn(str(self.param.pk), r.target)
+        self.assertEqual(r.result, "success")
+        self.assertEqual(r.status_code, 200)
+
+        # 查询接口：module / result / keyword 筛选
+        res_q = Client().get(
+            "/api/admin/logs/operation",
+            {"module": "系统参数", "result": "success", "keyword": "params"},
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        body = res_q.json()
+        self.assertEqual(body["total"], 1)
+        self.assertEqual(body["list"][0]["username"], "root")
+        res_miss = Client().get(
+            "/api/admin/logs/operation", {"module": "告警管理"}, HTTP_AUTHORIZATION=f"Bearer {token}"
+        )
+        self.assertEqual(res_miss.json()["total"], 0, "模块筛选不命中返回空列表")
+
+    def test_匿名与只读角色的写尝试留失败审计(self):
+        c = Client()
+        # 401：无令牌的写尝试（审计恰恰最需要「谁在越权尝试」）
+        res_anon = c.post("/api/admin/params", data="{}", content_type="application/json")
+        self.assertEqual(res_anon.status_code, 401)
+        # 403：viewer 的写尝试
+        vtoken = self._login(self.VIEWER)
+        res_v = c.put(
+            f"/api/admin/params/{self.param.pk}",
+            data=json.dumps({"value": "9"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {vtoken}",
+        )
+        self.assertEqual(res_v.status_code, 403)
+
+        rows = list(AdminOperationLog.objects.order_by("id"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r.result for r in rows], ["failed", "failed"])
+        self.assertEqual([r.status_code for r in rows], [401, 403])
+        self.assertEqual(rows[0].username, "", "匿名尝试无用户名")
+        self.assertEqual(rows[1].username, self.VIEWER["username"])
+
+        # 查询接口里匿名显示「-」（页面列不允许空白看着像脏数据）
+        qtoken2, _exp = auth_service.issue_token(self.admin)
+        res_q = Client().get("/api/admin/logs/operation", HTTP_AUTHORIZATION=f"Bearer {qtoken2}")
+        self.assertEqual(
+            [r["username"] for r in res_q.json()["list"]],
+            [self.VIEWER["username"], "-"],
+            "列表新→旧：viewer 的 403 后发生，排在匿名 401 前面",
+        )
+
+    def test_审计详情脱敏且审计失败不影响业务(self):
+        """password / token 字段写审计前必须脱敏；审计异常不拖垮业务响应。"""
+        token = self._login(self.ADMIN)
+        res = Client().post(
+            "/api/admin/product-codes/create",
+            data=json.dumps({"kind": "variety", "code": 99, "name": "测试品相", "password": "top-secret"}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION=f"Bearer {token}",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        r = AdminOperationLog.objects.latest("id")
+        self.assertIn("******", r.detail)
+        self.assertNotIn("top-secret", r.detail, "明文密码不得进入审计库")
+        self.assertEqual(r.module, "编码映射")
+        self.assertEqual(r.action, "新增")

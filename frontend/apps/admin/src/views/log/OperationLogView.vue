@@ -29,7 +29,22 @@ const columns: TableColumn[] = [
   { prop: 'operatedAt', label: '操作时间', width: 180, mono: true }
 ];
 
-const MODULES = ['用户管理', '系统参数', '告警管理', '产线主数据', '能源报表', '计量点位'];
+/** 与后端 auth._MODULE_PATTERNS 的模块名一一对应（v1.13.4 起为真实审计数据） */
+const MODULES = [
+  '用户管理',
+  '系统参数',
+  '告警管理',
+  '产线主数据',
+  '计量点位',
+  '能源配置',
+  '编码映射',
+  'PLC 设备',
+  '产量计量绑定',
+  '成本水',
+  '视频配置',
+  '飞书通知',
+  '其他'
+];
 </script>
 
 <template>

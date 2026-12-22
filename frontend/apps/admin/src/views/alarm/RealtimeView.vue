@@ -2,7 +2,8 @@
 /**
  * RealtimeView —— 实时告警
  * 只展示「未处理」告警，支持单条与批量确认（v1.11.0）、告警清单 CSV 导出。
- * 确认只写 acked_by / acked_at —— 操作审计日志尚未实现，不假装写了。
+ * 确认只写 acked_by / acked_at；这次写操作会经 AdminAuthMiddleware 落入
+ * 操作审计日志（/log/operation 可查，v1.13.4 起为真实数据）。
  */
 import { computed, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
@@ -39,7 +40,7 @@ async function ack(row: AlarmRecord) {
   await adminApi.ackAlarm(row.id);
   // v1.13.0：清掉 GET 缓存（含 /api/admin/overview），数据中心下轮取数即时反映
   clearApiCache();
-  ElMessage.success('已确认，该告警不再出现在未处理列表'); // 审计日志尚未实现，不谎称写了
+  ElMessage.success('已确认，该告警不再出现在未处理列表'); // 写操作已由后端中间件记入审计日志
 }
 
 /** 批量确认（v1.11.0）：勾选多条一次提交；后端幂等，已确认 / 已恢复的自动跳过 */
