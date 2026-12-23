@@ -40,3 +40,16 @@ class Command(BaseCommand):
         )
         for err in result["errors"]:
             self.stderr.write(f"飞书通知失败：{err}")
+
+        # v1.14.0：车间 / 类型 / 设备 单耗超标准 x% 通知（系统参数
+        # alert.standard_over_percent，NULL / 0 = 关闭）
+        over = FA.scan_standard_over(now=now)
+        if over["enabled"]:
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"单耗超标扫描：检查 {over['checked']} 项，发送 {over['sent']} 条，"
+                    f"已存在跳过 {over['skipped']} 条"
+                )
+            )
+            for err in over["errors"]:
+                self.stderr.write(f"单耗超标通知失败：{err}")

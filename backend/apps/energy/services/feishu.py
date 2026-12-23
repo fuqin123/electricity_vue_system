@@ -199,3 +199,49 @@ def build_detail_card(
             {"tag": "note", "elements": [{"tag": "plain_text", "content": "数据来源：能源产效管理平台 · 按生产日小时数据"}]},
         ],
     }
+
+
+def build_standard_over_card(
+    *,
+    scope_label: str,
+    workshop_label: str,
+    date_text: str,
+    hour_text: str,
+    usage: float | None,
+    output: float | None,
+    actual: float | None,
+    standard: float | None,
+    over_pct: float | None,
+    threshold_pct: float,
+    users: list[dict],
+) -> dict:
+    """单耗超标提醒卡片（v1.14.0 现场新增）。
+
+    内容按现场要求：车间相关信息（所属车间 + 范围）、用电量、产量、
+    实际单耗、标准单耗、超出幅度与阈值。
+    """
+    at_text = _mentions(users)
+    lines = [
+        f"**所属车间**：{workshop_label}",
+        f"**范围**：{scope_label}",
+        f"**时间**：{date_text} {hour_text}",
+        f"**用电量**：{_fmt(usage)} kWh",
+        f"**标箱产量**：{_fmt(output)} 标箱",
+        f"**实际单耗**：{_fmt(actual)} kWh/标箱",
+        f"**标准单耗**：{_fmt(standard)} kWh/标箱",
+        f"**超出幅度**：+{_fmt(over_pct)}%（通知阈值：超标准 {threshold_pct:g}%）",
+    ]
+    if at_text:
+        lines.append(f"**负责人**：{at_text}")
+    lines.append("> 该时段单位电耗超过标准单耗设定幅度，请关注设备运行与负荷情况。")
+    return {
+        "config": {"wide_screen_mode": True},
+        "header": {
+            "template": "red",
+            "title": {"tag": "plain_text", "content": f"单耗超标提醒 · {scope_label}"},
+        },
+        "elements": [
+            {"tag": "div", "text": {"tag": "lark_md", "content": "\n".join(lines)}},
+            {"tag": "note", "elements": [{"tag": "plain_text", "content": "数据来源：能源产效管理平台 · 上一已结束小时（生产日口径）"}]},
+        ],
+    }

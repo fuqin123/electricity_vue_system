@@ -297,3 +297,213 @@ def detail_card_from_value(value: dict) -> dict:
         unit=UNIT.get(energy, ""),
         users=_users_for(line),
     )
+
+
+# ══════════════════════════════════════════════════════════════
+#  单耗超标通知（v1.14.0 现场新增）
+#  绑定树的 车间 / 类型 / 设备 每个口径逐小时对比「实际单耗 vs 标准单耗」，
+#  超过系统参数设定的 x% 就推飞书群。标准单耗的解析与 range 接口同源：
+#  本口径行（bd/bt/bw）→ 语义归类预设分项（ice_water / air / aux_all）
+#  → 单线行标准 → 车间标准。
+# ══════════════════════════════════════════════════════════════
+
+from ..models import SystemParam  # noqa: E402
+from ..models import MeterBindingAssignment, MeterBindingDevice, MeterBindingType, MeterBindingWorkshop  # noqa: E402
+from . import standards as STD  # noqa: E402
+
+PARAM_STANDARD_OVER_PERCENT = "alert.standard_over_percent"
+SCOPE_UNIT_PREFIX = "unit:"
+
+
+def standard_over_percent() -> float:
+    """单耗超标通知阈值（%）：实际单耗 > 标准 × (1 + x/100) 时提醒。
+
+    NULL / 0 = 关闭（系统参数页「飞书通知」组维护）。
+    """
+    row = SystemParam.objects.filter(key=PARAM_STANDARD_OVER_PERCENT).first()
+    if row is None or row.value is None:
+        return 0.0
+    try:
+        return max(0.0, float(row.value))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _binding_units() -> list[dict]:
+    """计量绑定树的检查单元：设备(bd) / 类型(bt) / 车间(bw)，各带成员电表。
+
+    单元去重：同一块表可能被多个设备引用，各层各自按表 id 去重。
+    label 带所属车间（现场要求消息里要有车间相关信息）。
+    """
+    def _dedup(ids: list[int]) -> list[EnergyMeter]:
+        """按 id 去重并保持顺序，批量取回（避免逐块表打一次查询）。"""
+        uniq_ids = list(dict.fromkeys(ids))
+        rows = EnergyMeter.objects.filter(id__in=uniq_ids).select_related("line", "energy_type")
+        by_id = {r.id: r for r in rows}
+        return [by_id[i] for i in uniq_ids if i in by_id]
+
+    units: list[dict] = []
+    for w in MeterBindingWorkshop.objects.all().order_by("id"):
+        ws_meter_ids: list[int] = []
+        for t in MeterBindingType.objects.filter(workshop=w).order_by("id"):
+            t_meter_ids: list[int] = []
+            for d in MeterBindingDevice.objects.filter(type=t).order_by("id"):
+                d_meters = [
+                    a.meter
+                    for a in d.assignments.select_related("meter", "meter__energy_type", "meter__line")
+                    if a.meter.enabled and a.meter.energy_type.type_code == EnergyType.ELECTRIC
+                ]
+                if not d_meters:
+                    continue
+                ids = list(dict.fromkeys(m.id for m in d_meters))
+                t_meter_ids.extend(ids)
+                ws_meter_ids.extend(ids)
+                units.append(
+                    {
+                        "scope": f"bd:{d.id}",
+                        "label": f"{t.name}·{d.name}（设备）",
+                        "workshop": w.name,
+                        "meters": _dedup(ids),
+                    }
+                )
+            if t_meter_ids:
+                units.append(
+                    {
+                        "scope": f"bt:{t.id}",
+                        "label": f"{t.name}（类型）",
+                        "workshop": w.name,
+                        "meters": _dedup(t_meter_ids),
+                    }
+                )
+        if ws_meter_ids:
+            units.append(
+                {
+                    "scope": f"bw:{w.id}",
+                    "label": "全部口径（车间）",
+                    "workshop": w.name,
+                    "meters": _dedup(ws_meter_ids),
+                }
+            )
+    return units
+
+
+def _meters_hour_usage(meters: list[EnergyMeter], stat_date: date_cls, stat_hour: int) -> float | None:
+    """该小时一组电表的用量（SUMMABLE 宽容合计；无任何行 → None）。"""
+    if not meters:
+        return None
+    total = (
+        EnergyHourly.objects.filter(
+            meter__in=[m.id for m in meters],
+            stat_date=stat_date,
+            stat_hour=stat_hour,
+            quality__in=EnergyHourly.SUMMABLE,
+        ).aggregate(t=Sum("consumption"))["t"]
+    )
+    return float(total) if total is not None else None
+
+
+def _unit_line(meters: list[EnergyMeter]) -> ProductionLine | None:
+    """成员表全部落在同一条真实产线时返回该线（产量与 @负责人用），否则 None。"""
+    line_ids = {m.line_id for m in meters if m.line is not None and m.line.is_line}
+    if len(line_ids) != 1:
+        return None
+    return ProductionLine.objects.filter(id=line_ids.pop()).first()
+
+
+def _unit_standard(scope: str, meters: list[EnergyMeter]) -> tuple[float | None, str]:
+    """检查单元的标准单耗（与 range 虚线同一套解析链）。
+
+      ① 本口径行（bd:<id> / bt:<id> / bw:<id>）；
+      ② 语义归类预设分项（ice_water / air / aux_all）；
+      ③ 单一产线 → 该线行标准；
+      ④ 车间标准。
+    归类为纯瓶胚 / 调配且①未配置 → None（不检查，没有标准就不评判）。
+    """
+    own = STD.category_standard(scope, EnergyType.ELECTRIC)
+    if own is not None:
+        return own, "本口径配置"
+    codes = [m.code for m in meters]
+    cat, aux_only = STD.aux_standard_category_for(codes)
+    if aux_only:
+        if cat is not None:
+            return STD.category_standard(cat, EnergyType.ELECTRIC), "预设辅机分项"
+        return None, ""
+    line = _unit_line(meters)
+    if line is not None:
+        line_std = STD.standard_for_line(line, EnergyType.ELECTRIC)
+        if line_std is not None:
+            return float(line_std), f"线标准（{line.line_name}）"
+    ws = STD.workshop_standard(EnergyType.ELECTRIC)
+    return (ws, "车间标准") if ws is not None else (None, "")
+
+
+def scan_standard_over(now: datetime | None = None) -> dict:
+    """扫描上一个已结束小时，车间 / 类型 / 设备单耗超标准的推飞书。"""
+    now = now or datetime.now()
+    cfg = FS.load_config()
+    result = {"enabled": cfg.enabled, "checked": 0, "sent": 0, "skipped": 0, "errors": []}
+    if not cfg.enabled or not cfg.app_id or not cfg.app_secret or not cfg.chat_id:
+        return result
+    pct = standard_over_percent()
+    if pct <= 0:
+        return result
+
+    closed = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    stat_date, stat_hour = closed.date(), closed.hour
+    hour_text = f"{stat_hour:02d}:00—{(stat_hour + 1) % 24:02d}:00"
+
+    for unit in _binding_units():
+        usage = _meters_hour_usage(unit["meters"], stat_date, stat_hour)
+        if usage is None:
+            continue
+        line = _unit_line(unit["meters"])
+        output = _hour_output(line, stat_date, stat_hour)
+        if output <= 0:
+            continue  # 产量为 0 / 缺失 → 单耗算不出，不评判
+        actual = usage / output
+        std, std_src = _unit_standard(unit["scope"], unit["meters"])
+        if not std or std <= 0:
+            continue
+        result["checked"] += 1
+        over_pct = (actual / std - 1) * 100
+        if over_pct <= pct:
+            continue
+
+        scope_key = f"{SCOPE_UNIT_PREFIX}{unit['scope']}"[:32]
+        if FeishuAlertLog.objects.filter(
+            energy="electric", scope_key=scope_key, stat_date=stat_date, stat_hour=stat_hour
+        ).exists():
+            result["skipped"] += 1
+            continue
+        try:
+            card = FS.build_standard_over_card(
+                scope_label=unit["label"],
+                workshop_label=unit["workshop"],
+                date_text=stat_date.isoformat(),
+                hour_text=hour_text,
+                usage=usage,
+                output=output,
+                actual=round(actual, 3),
+                standard=round(std, 3),
+                over_pct=round(over_pct, 1),
+                threshold_pct=pct,
+                users=_users_for(line),
+            )
+            message_id = FS.send_card(card, cfg=cfg)
+            FeishuAlertLog.objects.create(
+                energy="electric",
+                line=line,
+                scope_key=scope_key,
+                stat_date=stat_date,
+                stat_hour=stat_hour,
+                usage_value=Decimal(str(round(usage, 3))),
+                output_value=Decimal(str(round(output, 3))),
+                threshold=Decimal(str(round(std, 3))),
+                message_id=message_id,
+                note=f"{unit['workshop']} · {unit['label']} 单耗 {actual:.3f} 超标准 {std:.3f} 达 {over_pct:.1f}%",
+            )
+            result["sent"] += 1
+        except FS.FeishuError as exc:
+            logger.warning("单耗超标通知失败：%s %s", unit["label"], exc)
+            result["errors"].append(str(exc))
+    return result

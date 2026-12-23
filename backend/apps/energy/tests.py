@@ -7822,3 +7822,149 @@ class AuxStandardConfigTests(TestCase):
         self.assertIsNone(STD.category_standard("bd:%d" % bd.id))
         # bt 行未删，仍在
         self.assertIn("bt:%d" % bt.id, items)
+
+
+class StandardOverAlertTests(TestCase):
+    """v1.14.0：单耗超标通知 —— 车间 / 类型 / 设备单耗超标准 x% 推飞书。
+
+    阈值在「系统参数」页（alert.standard_over_percent，NULL / 0 = 关闭）；
+    标准单耗解析与电计量页虚线同源：本口径行 → 语义归类预设分项
+    （ice_water / air / aux_all）→ 单线行标准 → 车间标准；纯瓶胚 / 调配
+    未配置标准则不评判。同一「口径 + 小时」只发一次（FeishuAlertLog）。
+    """
+
+    DAY = datetime(2026, 11, 20).date()
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.ws = ProductionLine.default_workshop()
+        cls.line = ProductionLine.objects.create(
+            line_code="W981", line_name="超标线", node_type=ProductionLine.NODE_LINE,
+            parent=cls.ws, product="冰红茶 500ml",
+        )
+        cls.aux = ProductionLine.objects.create(
+            line_code="W-AUX-SO", line_name="超标辅机", node_type=ProductionLine.NODE_AUX, parent=cls.ws
+        )
+        cls.gw = EnergyGateway.objects.create(
+            code="GW-SO", name="超标网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        cls.m1 = EnergyMeter.objects.create(
+            code="E-SO-1", name="超标线电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.line, gateway=cls.gw, unit="kWh",
+            usage_type="生产线用电", device_name="生产线",
+        )
+        cls.mi = EnergyMeter.objects.create(
+            code="E-SO-I", name="超标冰水电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+            usage_type="辅机用电", device_name="冰水机",
+        )
+        cls.mb = EnergyMeter.objects.create(
+            code="E-SO-B", name="超标调配电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+            usage_type="调配用电", device_name="溶糖CIP",
+        )
+        # 绑定树：车间 → 生产线用电 / 辅机用电 / 调配用电
+        cls.bws = MeterBindingWorkshop.objects.create(name="超标绑定车间")
+        cls.bt_line = MeterBindingType.objects.create(
+            workshop=cls.bws, energy_type=etype(EnergyType.ELECTRIC), name="生产线用电"
+        )
+        cls.bt_aux = MeterBindingType.objects.create(
+            workshop=cls.bws, energy_type=etype(EnergyType.ELECTRIC), name="辅机用电"
+        )
+        cls.bt_blend = MeterBindingType.objects.create(
+            workshop=cls.bws, energy_type=etype(EnergyType.ELECTRIC), name="调配用电"
+        )
+        cls.dev_line = MeterBindingDevice.objects.create(type=cls.bt_line, name="一线")
+        cls.dev_ice = MeterBindingDevice.objects.create(type=cls.bt_aux, name="冰水机")
+        cls.dev_blend = MeterBindingDevice.objects.create(type=cls.bt_blend, name="调配")
+        for dev, m in ((cls.dev_line, cls.m1), (cls.dev_ice, cls.mi), (cls.dev_blend, cls.mb)):
+            MeterBindingAssignment.objects.create(device=dev, meter=m)
+        # 预设辅机分项：冰水 0.10（车间 0.56 由迁移种子给出）
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), category=WorkshopStandard.CATEGORY_ICE_WATER,
+            defaults={"value": Decimal("0.10")},
+        )
+        # 阈值 10%
+        SystemParam.objects.update_or_create(
+            key="alert.standard_over_percent",
+            defaults={"name": "单耗超标通知阈值", "value": Decimal("10"), "unit": "%", "group": "飞书通知"},
+        )
+
+    @staticmethod
+    def _hourly(meter, day, hour, value):
+        # hour = **时钟小时**：扫描按「上一个已结束小时」的时钟桶查
+        # （11:05 扫 10:00—11:00 那桶），不能用生产日序号（hour_bucket）
+        EnergyHourly.objects.create(
+            meter=meter, line=meter.line, energy_type=meter.energy_type,
+            stat_date=day, stat_hour=hour,
+            consumption=Decimal(str(value)), quality=EnergyHourly.Q_OK,
+        )
+
+    @staticmethod
+    def _output(line, day, hour, value):
+        ProductionCaseHourly.objects.create(
+            line=line, stat_date=day, stat_hour=hour,
+            standard_cases=Decimal(str(value)),
+        )
+
+    @staticmethod
+    def _patched_scan(now):
+        """拦截飞书发送（不发真网络），返回 (scan结果, 已发送卡片列表)。"""
+        from types import SimpleNamespace
+        sent_cards = []
+
+        def fake_send(card, chat_id=None, cfg=None):
+            sent_cards.append(card)
+            return "mid-test"
+
+        cfg = SimpleNamespace(
+            enabled=True, app_id="a", app_secret="s", chat_id="c",
+            electric_threshold=0, water_threshold=0, steam_threshold=0,
+        )
+        with mock.patch.object(feishu_alerts_service.FS, "load_config", return_value=cfg), \
+             mock.patch.object(feishu_alerts_service.FS, "send_card", side_effect=fake_send):
+            res = feishu_alerts_service.scan_standard_over(now=now)
+        return res, sent_cards
+
+    def test_超标准单元推送且同小时只发一次(self):
+        # 10 点：线表 100kWh / 产量 100 标箱 → 单耗 1.0；车间标准 0.56 → 超 78.6%
+        # 冰水表 20kWh / 全厂产量 100 → 0.2；预设冰水 0.10 → 超 100%
+        # 调配表无标准 → 不评判
+        self._hourly(self.m1, self.DAY, 10, 100)
+        self._hourly(self.mi, self.DAY, 10, 20)
+        self._hourly(self.mb, self.DAY, 10, 30)
+        self._output(self.line, self.DAY, 10, 100)
+
+        now = datetime(2026, 11, 20, 11, 5)
+        res, cards = self._patched_scan(now)
+        self.assertTrue(res["enabled"])
+        self.assertGreaterEqual(res["sent"], 3, "线设备/线类型/冰水设备/冰水类型/车间 多单元命中")
+        self.assertEqual(res["errors"], [])
+        # 卡片包含现场要求的信息要素
+        head = cards[0]["elements"][0]["text"]["content"]
+        for key in ("所属车间", "用电量", "标箱产量", "实际单耗", "标准单耗", "超出幅度"):
+            self.assertIn(key, head)
+        # 同一小时重跑 → 全部去重跳过
+        res2, cards2 = self._patched_scan(now)
+        self.assertEqual(res2["sent"], 0)
+        self.assertEqual(res2["skipped"], res["sent"])
+        self.assertEqual(cards2, [])
+
+    def test_阈值为0或未配置则不检查(self):
+        self._hourly(self.m1, self.DAY, 10, 100)
+        self._output(self.line, self.DAY, 10, 100)
+        SystemParam.objects.update_or_create(
+            key="alert.standard_over_percent", defaults={"value": None}
+        )
+        res, cards = self._patched_scan(datetime(2026, 11, 20, 11, 5))
+        self.assertEqual(res["checked"], 0)
+        self.assertEqual(res["sent"], 0)
+        self.assertEqual(cards, [])
+
+    def test_未超标准不推送(self):
+        # 单耗 0.55 < 0.56 × 1.1 = 0.616
+        self._hourly(self.m1, self.DAY, 10, 55)
+        self._output(self.line, self.DAY, 10, 100)
+        res, cards = self._patched_scan(datetime(2026, 11, 20, 11, 5))
+        self.assertEqual(res["sent"], 0)
+        self.assertEqual(cards, [])

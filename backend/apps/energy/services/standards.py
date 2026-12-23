@@ -5,7 +5,13 @@ from __future__ import annotations
 import re
 from decimal import Decimal
 
-from ..models import EnergyType, ProductionLine, StandardUnitConsumption, WorkshopStandard
+from ..models import (
+    EnergyMeter,
+    EnergyType,
+    ProductionLine,
+    StandardUnitConsumption,
+    WorkshopStandard,
+)
 
 _CAPACITY_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|mL|ML|l|L)\b")
 #: v1.13.3 三段式「品相/容量/入数」的第 2 段（容量可带单位也可不带）
@@ -119,3 +125,72 @@ def workshop_standard_map() -> dict[str, float | None]:
     if out.get(EnergyType.ELECTRIC) is None:
         out[EnergyType.ELECTRIC] = _line_average_standard()
     return out
+
+
+# ══════════════════════════════════════════════════════════════
+#  计量语义归类（v1.14.0）—— range 标准虚线与「单耗超标通知」共用
+#  放在这里而不是 api.py：告警扫描（services 层）也要用，避免循环导入。
+# ══════════════════════════════════════════════════════════════
+
+
+def standard_meter_category(m: EnergyMeter) -> str:
+    """标准虚线判定的**放宽版**归类。
+
+    与日报分项的严格口径（节点优先、只认辅机节点）不同：计量绑定树允许把
+    **产线节点上的设备表**绑进辅机设备组 —— 生产实测「冰水机」设备组里有
+    E-A5-03（五线冰水机电表，挂 W104、usage_type=生产线用电）。选这个设备组
+    看用量时，现场要的就是冰水口径。所以按**设备语义关键词**归类，不卡节点：
+
+      ice / air / preform / blend / other（生产线、吹瓶机等不属于任何分项）。
+
+    关键词顺序：调配 → 高压/低压 → 瓶胚 → 冰水（E-AUX-3-9 名称同时含
+    「高压」「瓶胚」，现场归「高压」，高压必须先判）。
+    """
+    text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
+    node = (m.line.line_code or "").upper() if m.line_id else ""
+    if "BLEND" in node or "调配" in text:
+        return "blend"
+    if "高压" in text or "低压" in text:
+        return "air"
+    if "瓶胚" in text:
+        return "preform"
+    if "冰水" in text:
+        return "ice"
+    if m.line is not None and m.line.node_type == ProductionLine.NODE_AUX:
+        return "ice"  # 辅机节点上未识别的表按冰水兜底（现场冰水泵 / 主机 / 塔）
+    return "other"
+
+
+def aux_standard_category_for(codes: list[str]) -> tuple[str | None, bool]:
+    """按一组计量点编码判断辅机标准口径，返回 `(category, aux_only)`。
+
+      · category：ice_water / air / aux_all，或 None；
+      · aux_only：命中集合是否整体属于辅机分项语义。
+
+    判定：
+      · 含生产线 / 吹瓶机等 other 表（多线聚合、产线单表、线节点选择）
+        → (None, False) —— 调用方回退既有口径（线标准 / 车间标准）；
+      · 全部冰水 → (ice_water, True)；全部高低压 → (air, True)；
+        冰水 + 高低压混合 → (aux_all, True)；
+      · 纯辅机语义但混入瓶胚 / 调配 → (None, True) —— 无预设标准，
+        调用方下发 null（配置了对应 bt/bd 行则更早命中，不会走到这里）。
+    """
+    if not codes:
+        return None, False
+    meters = list(EnergyMeter.objects.filter(code__in=codes).select_related("line", "energy_type"))
+    if not meters or len(meters) != len(codes):
+        return None, False
+    cats: set[str] = set()
+    for m in meters:
+        if m.energy_type.type_code != EnergyType.ELECTRIC:
+            return None, False
+        cats.add(standard_meter_category(m))
+    if "other" in cats:
+        return None, False
+    if cats == {"ice"}:
+        return WorkshopStandard.CATEGORY_ICE_WATER, True
+    if cats == {"air"}:
+        return WorkshopStandard.CATEGORY_AIR, True
+    if cats <= {"ice", "air"}:
+        return WorkshopStandard.CATEGORY_AUX_ALL, True
+    return None, True
