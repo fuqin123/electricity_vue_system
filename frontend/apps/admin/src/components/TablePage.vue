@@ -60,9 +60,19 @@ const query = computed<PageQuery>(() => ({
   ...(props.extraQuery ?? {})
 }));
 
-/** 安全取值：把领域对象按字符串索引读取，供 formatter / 默认渲染使用 */
+/**
+ * 安全取值：把领域对象按字符串索引读取，供 formatter / 默认渲染使用。
+ *
+ * v1.14.0：prop 支持**点路径**（如 `lines.W103.kwh`）—— 能源日报的各线列
+ * 就是嵌套结构，此前直接 `row[prop]` 取不到任何值，整片「一线用电/产量/电单耗」
+ * 全显示 `--`，而小计 / 全厂列（平铺 prop）正常，看起来像「只有各线没数据」。
+ * 路径中途遇到 null / undefined 时整体返回 undefined（显示 --），不抛错。
+ */
 function cell(row: T, prop: string): unknown {
-  return (row as Record<string, unknown>)[prop];
+  if (!prop.includes('.')) return (row as Record<string, unknown>)[prop];
+  return prop
+    .split('.')
+    .reduce<unknown>((o, k) => (o == null ? o : (o as Record<string, unknown>)[k]), row);
 }
 
 function cellText(row: T, col: TableColumn<T>): string {

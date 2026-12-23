@@ -46,7 +46,7 @@ async function load() {
 
 onMounted(load);
 
-/** 动态列：日期（固定左）+ 各线三列 + 小计 / 全厂列 */
+/** 动态列：日期（固定左）+ 各线三列 + 线别小计 + 辅机分项（v1.14.0）+ 小计 / 全厂列 */
 const columns = computed<LocalColumn[]>(() => {
   const r = report.value;
   if (!r) return [];
@@ -63,7 +63,35 @@ const columns = computed<LocalColumn[]>(() => {
   list.push(
     { prop: 'lineKwhSubtotal', label: '线别用电小计(kWh)', width: 140, mono: true, align: 'right' },
     { prop: 'lineOutputSubtotal', label: '线别产量小计(标箱)', width: 145, mono: true, align: 'right' },
+    // ── 辅机分项（v1.14.0）：瓶胚只计电量；冰水 / 高低压单耗 = 用量 ÷ 全厂产量 ──
+    { prop: 'aux.preformKwh', label: '瓶胚用电(kWh)', width: 120, mono: true, align: 'right' },
+    { prop: 'aux.iceKwh', label: '冰水用电(kWh)', width: 120, mono: true, align: 'right' },
+    {
+      prop: 'aux.iceUnitKwh',
+      label: '冰水单耗(实际/标准)',
+      width: 150,
+      mono: true,
+      align: 'right',
+      formatter: (row) => unitWithStd(row, 'iceUnitKwh', r.auxStandards.ice)
+    },
+    { prop: 'aux.airKwh', label: '高低压用电(kWh)', width: 130, mono: true, align: 'right' },
+    {
+      prop: 'aux.airUnitKwh',
+      label: '高低压单耗(实际/标准)',
+      width: 160,
+      mono: true,
+      align: 'right',
+      formatter: (row) => unitWithStd(row, 'airUnitKwh', r.auxStandards.air)
+    },
     { prop: 'auxKwh', label: '辅机用电小计(kWh)', width: 140, mono: true, align: 'right' },
+    {
+      prop: 'aux.auxAllUnitKwh',
+      label: '辅机整体单耗(实际/标准)',
+      width: 170,
+      mono: true,
+      align: 'right',
+      formatter: (row) => unitWithStd(row, 'auxAllUnitKwh', r.auxStandards.auxAll)
+    },
     { prop: 'totalKwh', label: '全厂总用电(kWh)', width: 140, mono: true, align: 'right' },
     { prop: 'waterT', label: '全厂用水(t)', width: 120, mono: true, align: 'right' },
     { prop: 'steamT', label: '全厂用汽(t)', width: 120, mono: true, align: 'right' },
@@ -75,6 +103,17 @@ const columns = computed<LocalColumn[]>(() => {
   );
   return list;
 });
+
+/**
+ * 「实际 / 标准」单耗格：两个都可能缺（未标定 / 产量 0），各自显示 --，不补 0。
+ * 标准 = 车间/辅机标准单耗配置（kWh/标箱）；瓶胚没有单耗列（产量未接入）。
+ */
+function unitWithStd(row: unknown, field: string, std: number | null | undefined): string {
+  const aux = (row as { aux?: Record<string, number | null> | null })?.aux ?? {};
+  const v = aux[field];
+  const f = (x: number | null | undefined) => (x === null || x === undefined ? '--' : String(x));
+  return `${f(v)} / ${f(std ?? null)}`;
+}
 
 const tableData = computed(() => report.value?.days ?? []);
 
@@ -99,7 +138,8 @@ function exportCsv() {
   const head = cols.map((c) => c.label.replace(/,/g, '，'));
   const lines = [head.join(',')];
   for (const row of r.days as unknown as Record<string, unknown>[]) {
-    lines.push(cols.map((c) => fmtCell(row, String(c.prop))).join(','));
+    // formatter 列（「实际 / 标准」单耗格）与表格同一套文本，避免导出和页面不一致
+    lines.push(cols.map((c) => (c.formatter ? c.formatter(row) : fmtCell(row, String(c.prop)))).join(','));
   }
   const csv = '﻿' + lines.join('\r\n');
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));

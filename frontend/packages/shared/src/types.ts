@@ -92,7 +92,7 @@ export interface LineData {
   /** 额定产能换算成标箱/小时（v1.8.6）；没有标箱数据时退回 rated */
   ratedCases?: number;
   product: string;
-  /** 标准电单耗（kWh/千瓶）；未标定为 null，界面显示 -- */
+  /** 标准电单耗（kWh/标箱，v1.14.0 口径修正：现场按标箱配置，界面原值显示）；未标定为 null，界面显示 -- */
   standardUnitKwh: number | null;
   status: LineStatus;
   /** 停机原因备注，如「CIP 清洗停机」 */
@@ -535,8 +535,16 @@ export interface StandardUnitRow {
   updatedBy?: string;
 }
 
-/** 新增/修改标准单耗时可选的组织节点 */
+/**
+ * 车间 / 辅机标准单耗项（v1.13.5 车间口径，v1.14.0 起带分项）。
+ * workshop = 车间整体（电/水/汽）；ice_water / air / aux_all = 辅机分项（只配电）。
+ * 瓶胚没有标准行：瓶胚产量未接入，只计用电量、不算单耗。
+ */
 export interface WorkshopStandardItem {
+  /** workshop / ice_water / air / aux_all */
+  category: string;
+  /** 口径的显示名（车间整体 / 辅机-冰水 / 辅机-高低压 / 辅机整体(冰水+高低压)） */
+  categoryLabel: string;
   /** ELECTRIC / WATER / STEAM */
   energy: string;
   name: string;
@@ -544,6 +552,20 @@ export interface WorkshopStandardItem {
   unit: string;
   /** null = 未标定 */
   value: number | null;
+}
+
+/** 能源日报的辅机分项（v1.14.0）：瓶胚只计电量；单耗 = 用量 ÷ 全厂产量（kWh/标箱） */
+export interface DailyReportAux {
+  /** 瓶胚用电（kWh，不算单耗） */
+  preformKwh: number | null;
+  iceKwh: number | null;
+  iceUnitKwh: number | null;
+  /** 高低压（空压） */
+  airKwh: number | null;
+  airUnitKwh: number | null;
+  /** 辅机整体 = 冰水 + 高低压（不含瓶胚 / 调配） */
+  auxAllKwh: number | null;
+  auxAllUnitKwh: number | null;
 }
 
 /** 能源日报的一行 = 一个生产日（06:00—次日 06:00）。 */
@@ -555,6 +577,8 @@ export interface DailyEnergyReportRow {
   lineKwhSubtotal: number | null;
   /** 线别产量小计（标箱） */
   lineOutputSubtotal: number | null;
+  /** 辅机分项（v1.14.0）：瓶胚只计电量；冰水 / 高低压 / 整体单耗 = 用量 ÷ 全厂产量 */
+  aux: DailyReportAux;
   /** 辅机用电小计（辅机 / 瓶胚 / 调配等辅助计量单元节点之和，kWh） */
   auxKwh: number | null;
   /** 全厂总用电（= 线别小计 + 辅机小计） */
@@ -579,6 +603,8 @@ export interface DailyEnergyReport {
   from: string;
   to: string;
   lines: { code: string; name: string }[];
+  /** 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --） */
+  auxStandards: { ice: number | null; air: number | null; auxAll: number | null };
   days: DailyEnergyReportRow[];
   note: string;
 }

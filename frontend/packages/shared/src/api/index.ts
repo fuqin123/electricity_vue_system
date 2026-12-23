@@ -671,15 +671,17 @@ export const adminApi = {
     return request<{ deleted: number }>(`/api/admin/standard-units?${qs}`, { method: 'DELETE' });
   },
   /**
-   * v1.13.5：车间标准单耗（车间口径没有瓶型维度，按能源一行）。
-   * 电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定。大屏「车间目标」与
-   * 计量页车间口径单耗图的标准虚线都读这里。
+   * 车间 / 辅机标准单耗（v1.13.5 车间口径，v1.14.0 起带辅机分项）。
+   * items 含 workshop（电/水/汽）与 ice_water / air / aux_all（电）。
+   * 电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定。大屏「车间目标」、
+   * 计量页标准虚线、日报辅机分项的标准对比列都读这里。
    */
   async getWorkshopStandardUnits(): Promise<{ items: WorkshopStandardItem[] }> {
     return request<{ items: WorkshopStandardItem[] }>('/api/admin/standard-units/workshop');
   },
+  /** values 按口径分组：{ workshop: {ELECTRIC: "0.56"}, ice_water: {ELECTRIC: "0.03"} } */
   async saveWorkshopStandardUnits(
-    values: Record<string, string | number | null>,
+    values: Record<string, Record<string, string | number | null>>,
     updatedBy = 'admin'
   ): Promise<{ saved: number; items: WorkshopStandardItem[] }> {
     return request<{ saved: number; items: WorkshopStandardItem[] }>(
