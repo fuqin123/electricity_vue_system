@@ -597,7 +597,8 @@ def build_line(line: ProductionLine, now: datetime | None = None, *, closed: boo
         # 额定产能换算成「标箱/小时」，大屏按标箱编排小时计划
         "ratedCases": rated_cases,
         "product": line.product or "",
-        # 标准电单耗（kWh/千瓶）；未标定为 null，界面显示 --，不要回退到硬编码 8.2
+        # 标准电单耗（kWh/标箱，v1.14.0 口径修正：现场按标箱配置，界面原值显示，
+        # 不再做 ÷1000 的「千瓶」换算）；未标定为 null，界面显示 --
         "standardUnitKwh": standard_kwh,
         "status": status,
         "note": "" if prod.real else "产量数据源未接入",

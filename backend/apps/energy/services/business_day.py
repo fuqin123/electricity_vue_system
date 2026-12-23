@@ -93,6 +93,21 @@ def started_hours(day: date_cls, now: datetime) -> int:
     return min(24, int((now - day_start(day)).total_seconds() // 3600) + 1)
 
 
+def completed_hours(day: date_cls, now: datetime) -> int:
+    """生产日到 `now` 为止已经**结束**（整点结算过）的小时数，封顶 24。
+
+    与 `started_hours` 差 1：采集是「整点采上一小时」—— 10:00 时最多结算到
+    09:00 那一桶（09:00—10:00），10:00 这一桶根本还没采。数据上报完整率的
+    「应报点数」必须用它：按 started_hours 算，会把正在进行、必然还没有数的
+    当前小时当成「应报未报」，完整率整天被压低一个点位（现场反馈 2026-12-23）。
+    """
+    if now <= day_start(day):
+        return 0
+    if now >= day_end(day):
+        return 24
+    return min(24, int((now - day_start(day)).total_seconds() // 3600))
+
+
 def window_hours(start: datetime, end: datetime) -> list[tuple[date_cls, int]]:
     """[start, end) 内的全部小时桶（按时间正序），两端都应对齐整点。"""
     out: list[tuple[date_cls, int]] = []

@@ -1795,7 +1795,8 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
                         "code": et.type_code,
                         "name": et.type_name,
                         "unit": et.unit,
-                        "perUnit": f"{et.unit}/千瓶",
+                        # v1.14.0：现场按标箱口径配置（此前标「/千瓶」，与实际存储值量级不符）
+                        "perUnit": {"ELECTRIC": "kWh/标箱"}.get(et.type_code, "kg/标箱"),
                     }
                     for et in energies
                 ],
@@ -1806,7 +1807,9 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
                         "name": et.type_name,
                         "unit": {"ELECTRIC": "kWh/标箱"}.get(et.type_code, "kg/标箱"),
                         "value": (lambda r: float(r.value) if r and r.value is not None else None)(
-                            WorkshopStandard.objects.filter(energy_type=et).first()
+                            WorkshopStandard.objects.filter(
+                                energy_type=et, category=WorkshopStandard.CATEGORY_WORKSHOP
+                            ).first()
                         ),
                     }
                     for et in energies
@@ -1886,28 +1889,65 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
     return json_ok({"saved": len(pending), "row": rows[0] if rows else None})
 
 
-def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
-    """车间标准单耗（v1.13.5）—— 车间口径没有瓶型维度，按能源类型一行，可配置。
+#: v1.14.0：辅机分项标准口径（现场只用 ELECTRIC；瓶胚产量未接入，
+#: 只计用电量不算单耗 —— 不提供瓶胚的标准配置）。
+_AUX_STANDARD_CATEGORIES = (
+    (WorkshopStandard.CATEGORY_ICE_WATER, "辅机-冰水"),
+    (WorkshopStandard.CATEGORY_AIR, "辅机-高低压"),
+    (WorkshopStandard.CATEGORY_AUX_ALL, "辅机整体(冰水+高低压)"),
+)
 
-    GET    返回三种能源的当前配置值（电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定）。
-    PUT    `{values: {ELECTRIC: "0.56", WATER: "9.86", STEAM: "0.22"}}`，
-           空串 / null 表示未标定；值即生效，大屏 / 计量页虚线随下一次查询刷新。
-    消费方：大屏与数据中心「车间目标」、计量页车间口径单耗图的标准虚线。
+
+def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
+    """车间 / 辅机标准单耗（v1.13.5 车间口径，v1.14.0 起带分项），可配置。
+
+    GET    items = 车间整体（电 / 水 / 汽三种能源）+ 辅机分项（冰水 / 高低压 /
+           辅机整体，各一行电）。单位：电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定。
+    PUT    `{values: {workshop: {ELECTRIC: "0.56", ...}, ice_water: {ELECTRIC: "0.03"}, ...}}`
+           —— 按口径分组的嵌套对象，空串 / null 表示未标定；值即生效，
+           大屏 / 计量页虚线与日报标准列随下一次查询刷新。
+    消费方：大屏与数据中心「车间目标」、计量页车间口径单耗图的标准虚线、
+    能源日报辅机分项的标准对比列。
     """
     energies = list(EnergyType.objects.order_by("sort", "id"))
     units = {"ELECTRIC": "kWh/标箱", "WATER": "kg/标箱", "STEAM": "kg/标箱"}
 
+    def _val(r: WorkshopStandard | None) -> float | None:
+        return float(r.value) if r is not None and r.value is not None else None
+
     def _items() -> list[dict]:
-        rows = {r.energy_type_id: r for r in WorkshopStandard.objects.select_related("energy_type")}
-        return [
-            {
-                "energy": et.type_code,
-                "name": et.type_name,
-                "unit": units.get(et.type_code, ""),
-                "value": (lambda r: float(r.value) if r and r.value is not None else None)(rows.get(et.id)),
-            }
-            for et in energies
-        ]
+        rows = {
+            (r.energy_type_id, r.category): r
+            for r in WorkshopStandard.objects.select_related("energy_type")
+        }
+        items: list[dict] = []
+        # 车间整体：三种能源各一行（口径与 v1.13.5 一致）
+        for et in energies:
+            items.append(
+                {
+                    "category": WorkshopStandard.CATEGORY_WORKSHOP,
+                    "categoryLabel": "车间整体",
+                    "energy": et.type_code,
+                    "name": et.type_name,
+                    "unit": units.get(et.type_code, ""),
+                    "value": _val(rows.get((et.id, WorkshopStandard.CATEGORY_WORKSHOP))),
+                }
+            )
+        # 辅机分项：只配电（v1.14.0）
+        elec = next((et for et in energies if et.type_code == EnergyType.ELECTRIC), None)
+        if elec is not None:
+            for cat, label in _AUX_STANDARD_CATEGORIES:
+                items.append(
+                    {
+                        "category": cat,
+                        "categoryLabel": label,
+                        "energy": EnergyType.ELECTRIC,
+                        "name": elec.type_name,
+                        "unit": units[EnergyType.ELECTRIC],
+                        "value": _val(rows.get((elec.id, cat))),
+                    }
+                )
+        return items
 
     if request.method == "GET":
         return json_ok({"items": _items()})
@@ -1917,29 +1957,102 @@ def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
     body = _body(request)
     raw_values = body.get("values")
     if not isinstance(raw_values, dict):
-        return json_err("values 必须是对象（键为 ELECTRIC / WATER / STEAM）")
+        return json_err("values 必须是对象（键为口径 category，值为 {能源: 数值}）")
     updated_by = str(body.get("updatedBy") or "admin")[:32]
-    pending: list[tuple[EnergyType, float | None]] = []
-    for et in energies:
-        raw = raw_values.get(et.type_code)
-        if raw in (None, "", "null"):
-            value = None
-        else:
-            try:
-                value = Decimal(str(raw))
-            except (InvalidOperation, ValueError):
-                return json_err(f"{et.type_name}的车间标准单耗必须是数字或留空")
-            if value < 0:
-                return json_err(f"{et.type_name}的车间标准单耗不能为负数")
-            value = float(value)
-        pending.append((et, value))
+    energy_map = {et.type_code: et for et in energies}
+    valid_categories = {WorkshopStandard.CATEGORY_WORKSHOP} | {
+        cat for cat, _label in _AUX_STANDARD_CATEGORIES
+    }
+    pending: list[tuple[EnergyType, str, float | None]] = []
+    for cat, per_energy in raw_values.items():
+        if cat not in valid_categories:
+            return json_err(f"未知的统计口径：{cat}")
+        if not isinstance(per_energy, dict):
+            return json_err(f"口径 {cat} 的值必须是 {{能源: 数值}} 对象")
+        for code, raw in per_energy.items():
+            et = energy_map.get(str(code))
+            if et is None:
+                return json_err(f"未知的能源类型：{code}")
+            if cat != WorkshopStandard.CATEGORY_WORKSHOP and code != EnergyType.ELECTRIC:
+                return json_err("辅机分项标准只支持电（ELECTRIC）")
+            if raw in (None, "", "null"):
+                value = None
+            else:
+                try:
+                    value = Decimal(str(raw))
+                except (InvalidOperation, ValueError):
+                    return json_err(f"{cat} / {et.type_name} 的标准单耗必须是数字或留空")
+                if value < 0:
+                    return json_err(f"{cat} / {et.type_name} 的标准单耗不能为负数")
+                value = float(value)
+            pending.append((et, cat, value))
     with transaction.atomic():
-        for et, value in pending:
+        for et, cat, value in pending:
             WorkshopStandard.objects.update_or_create(
                 energy_type=et,
+                category=cat,
                 defaults={"value": value, "updated_by": updated_by},
             )
     return json_ok({"saved": len(pending), "items": _items()})
+
+
+def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
+    """辅机电表按现场口径分组（v1.14.0，能源日报辅机分项用）。
+
+    现场口径（2026-12-23）：
+      · preform  瓶胚（AUX-*PREFORM 节点 / 瓶胚用电）—— 只计用电量，不算单耗
+        （瓶胚产量未接入），但电量仍计入车间用电与辅机小计；
+      · ice      冰水（辅机节点下 device_name 含「冰水」的电表）；
+      · air      高低压（空压，device_name 含「高压 / 低压」的电表）；
+      · aux_all  辅机整体 = 冰水 + 高低压（= 空压冰水节点全部电表，不含瓶胚 / 调配）。
+    调配（AUX-*BLEND）不进任何分项：仍只体现在「辅机用电小计」与车间用电里。
+    未识别的辅机电表按「冰水」归类（现场冰水泵 / 主机 / 塔均如此命名），
+    保证 aux_all 恒等于空压冰水节点全部电量。
+    """
+    groups: dict[str, list[EnergyMeter]] = {"preform": [], "ice": [], "air": []}
+    qs = EnergyMeter.objects.filter(
+        energy_type__type_code=EnergyType.ELECTRIC,
+        enabled=True,
+        line__node_type=ProductionLine.NODE_AUX,
+    ).select_related("line")
+    for m in qs:
+        node = (m.line.line_code or "").upper()
+        text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
+        if "PREFORM" in node or "瓶胚" in text:
+            groups["preform"].append(m)
+        elif "BLEND" in node or "调配" in text:
+            continue
+        elif "高压" in text or "低压" in text:
+            groups["air"].append(m)
+        else:
+            groups["ice"].append(m)
+    return groups
+
+
+def _kwh_by_day(
+    meters: list[EnergyMeter], from_d: date_cls, to_d: date_cls
+) -> dict[date_cls, Decimal]:
+    """一组电表按生产日合计电量（宽容口径：只累加 SUMMABLE 行，缺表不否决整天）。
+
+    与日报的线别小计同一口径（B-563：有值的行求和，偏小值好过整列空白）。
+    一次查询取完整区间后按生产日序号分桶，避免逐日逐组打 92 次聚合。
+    """
+    out: dict[date_cls, Decimal] = {}
+    if not meters or from_d > to_d:
+        return out
+    rows = EnergyHourly.objects.filter(
+        B.hour_q(B.day_start(from_d), B.day_end(to_d)),
+        meter__in=[m.id for m in meters],
+        quality__in=EnergyHourly.SUMMABLE,
+        consumption__isnull=False,
+    ).values_list("stat_date", "stat_hour", "consumption")
+    for sd, sh, c in rows:
+        idx = B.hour_index(from_d, sd, sh)
+        if idx is None:
+            continue
+        day = from_d + timedelta(days=idx // 24)
+        out[day] = out.get(day, Decimal(0)) + Decimal(c)
+    return out
 
 
 def admin_report_daily(request: HttpRequest) -> JsonResponse:
@@ -1949,7 +2062,11 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
       · 各产线的用电量 / 产量（标箱）/ 电单耗（kWh/标箱）——
         线别电量含该线绑定瓶胚（吹瓶机）电表，即「线别 + 瓶胚小计」的单线部分；
       · 线别用电小计 / 线别产量小计（六线之和）；
-      · 辅机用电小计（辅机 / 瓶胚 / 调配等辅助计量单元节点之和）；
+      · 辅机分项（v1.14.0）：瓶胚用电（只计电量，不算单耗 —— 瓶胚产量未接入）、
+        冰水 / 高低压用电与实际单耗（= 用量 ÷ 全厂产量，kWh/标箱）、
+        辅机整体（冰水+高低压）用电与实际单耗；`auxStandards` 给出配置的
+        标准单耗（车间/辅机标准配置页维护），界面以「实际 / 标准」对比展示；
+      · 辅机用电小计（辅机 / 瓶胚 / 调配等辅助计量单元节点之和，含调配）；
       · 全厂总用电（= 线别小计 + 辅机小计，`_workshop_scope_lines` 口径）、
         全厂用水量（t）、全厂用汽量（t）、全厂产量（标箱）；
       · 全厂电单耗（kWh/标箱）、水单耗（kg/标箱 = t×1000÷标箱）、汽单耗（kg/标箱）。
@@ -1994,6 +2111,14 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         aux.line_code: S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_LINE, aux, keys, now=now)
         for aux in aux_nodes
     }
+    # 辅机分项（冰水 / 高低压 / 瓶胚）：节点级汇总行拆不出这些组，直接按小时表分组合计
+    aux_groups = _aux_electric_groups()
+    aux_days = {name: _kwh_by_day(meters, from_d, to_d) for name, meters in aux_groups.items()}
+    aux_standards = {
+        "ice": STD.category_standard(WorkshopStandard.CATEGORY_ICE_WATER),
+        "air": STD.category_standard(WorkshopStandard.CATEGORY_AIR),
+        "auxAll": STD.category_standard(WorkshopStandard.CATEGORY_AUX_ALL),
+    }
 
     def _num(v) -> float | None:
         return float(v) if v is not None else None
@@ -2025,12 +2150,27 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         aux_kwh_parts = [aux_rows[a.line_code][key].kwh for a in aux_nodes]
         aux_kwh_parts = [v for v in aux_kwh_parts if v is not None]
         ws = ws_rows[key]
+        ice_kwh = _num(aux_days["ice"].get(d))
+        air_kwh = _num(aux_days["air"].get(d))
+        aux_all = None
+        if aux_days["ice"].get(d) is not None or aux_days["air"].get(d) is not None:
+            aux_all = float(aux_days["ice"].get(d) or 0) + float(aux_days["air"].get(d) or 0)
         days_out.append(
             {
                 "day": key,
                 "lines": cells,
                 "lineKwhSubtotal": _num(sum(kwh_parts, Decimal(0))) if kwh_parts else None,
                 "lineOutputSubtotal": _num(sum(out_parts, Decimal(0))) if out_parts else None,
+                # ── 辅机分项（v1.14.0）：瓶胚只计电量；单耗 = 用量 ÷ 全厂产量 ──
+                "aux": {
+                    "preformKwh": _num(aux_days["preform"].get(d)),
+                    "iceKwh": ice_kwh,
+                    "iceUnitKwh": _div(ice_kwh, _num(ws.output)),
+                    "airKwh": air_kwh,
+                    "airUnitKwh": _div(air_kwh, _num(ws.output)),
+                    "auxAllKwh": _num(aux_all) if aux_all is not None else None,
+                    "auxAllUnitKwh": _div(_num(aux_all) if aux_all is not None else None, _num(ws.output)),
+                },
                 "auxKwh": _num(sum(aux_kwh_parts, Decimal(0))) if aux_kwh_parts else None,
                 "totalKwh": _num(ws.kwh),
                 "waterT": _num(ws.water_t),
@@ -2056,9 +2196,12 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
             "from": from_d.isoformat(),
             "to": to_d.isoformat(),
             "lines": [{"code": ln.line_code, "name": ln.line_name} for ln in lines],
+            # 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --）
+            "auxStandards": aux_standards,
             "days": days_out,
             "note": "生产日 06:00—次日 06:00；单耗口径：电 kWh/标箱、水 / 汽 kg/标箱；"
-            "线别电量含该线瓶胚（吹瓶机）电表；当日为实时数，06:30 结算后与日汇总一致。",
+            "线别电量含该线瓶胚（吹瓶机）电表；辅机分项单耗 = 用量 ÷ 全厂产量，"
+            "瓶胚只计电量不算单耗；当日为实时数，06:30 结算后与日汇总一致。",
         }
     )
 
@@ -2334,11 +2477,13 @@ def admin_overview(request: HttpRequest) -> JsonResponse:
     since = now - timedelta(hours=24)
 
     usage = _meter_today_usage()
+    # v1.14.0：应报点位按「已结束小时」算（completed_hours）—— 当前小时要等
+    # 下一个整点才采，把它算进分母会让「数据上报完整率」整天偏低一个点位。
     expect = (
         EnergyMeter.objects.filter(
             enabled=True, energy_type__type_code=EnergyType.ELECTRIC
         ).count()
-        * B.started_hours(day, now)
+        * B.completed_hours(day, now)
     )
     received = sum(a.get("hours", 0) for a in usage.values())
     online_ids = _online_gateway_ids(now)
@@ -2509,10 +2654,15 @@ def admin_lines(request: HttpRequest) -> JsonResponse:
 
 @require_GET
 def admin_quality(request: HttpRequest) -> JsonResponse:
-    """数据质量（按产线）：当前生产日的应报 / 实收 / 缺报。"""
+    """数据质量（按产线）：当前生产日的应报 / 实收 / 缺报。
+
+    应报点数按**已结束**的小时算（`completed_hours`，v1.14.0 修正）：采集是
+    「整点采上一小时」，10:00 时最多结算到 09:00 那一桶 —— 把正在进行、必然
+    还没有数的当前小时算进「应报」，完整率会整天被压低一个点位。
+    """
     now = datetime.now()
     day = B.production_day(now)
-    expect = B.started_hours(day, now)
+    expect = B.completed_hours(day, now)
     expect_buckets = [B.hour_bucket(day, i) for i in range(expect)]
     rows = []
     for ln in ProductionLine.active_lines_qs().order_by("sort", "line_code"):

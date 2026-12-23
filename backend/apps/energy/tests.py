@@ -7288,6 +7288,9 @@ class DailyEnergyReportTests(TestCase):
         cls.aux = ProductionLine.objects.create(
             line_code="W-AUX1", line_name="辅机单元", node_type=ProductionLine.NODE_AUX, parent=cls.ws
         )
+        cls.preform = ProductionLine.objects.create(
+            line_code="W-AUX-PREFORM", line_name="瓶胚单元", node_type=ProductionLine.NODE_AUX, parent=cls.ws
+        )
         cls.gw = EnergyGateway.objects.create(
             code="GW-REP", name="日报网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
         )
@@ -7302,6 +7305,23 @@ class DailyEnergyReportTests(TestCase):
         cls.ma = EnergyMeter.objects.create(
             code="E-REP-A", name="日报辅机电表", energy_type=etype(EnergyType.ELECTRIC),
             scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+            usage_type="调配用电", device_name="溶糖CIP",
+        )
+        # v1.14.0：辅机分项 —— 冰水 / 高低压（空压冰水节点）与瓶胚
+        cls.mi = EnergyMeter.objects.create(
+            code="E-REP-I", name="日报冰水电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+            usage_type="辅机用电", device_name="冰水泵1",
+        )
+        cls.mr = EnergyMeter.objects.create(
+            code="E-REP-R", name="日报高压机电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.aux, gateway=cls.gw, unit="kWh",
+            usage_type="辅机用电", device_name="1号高压机",
+        )
+        cls.mp = EnergyMeter.objects.create(
+            code="E-REP-P", name="日报瓶胚电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=cls.preform, gateway=cls.gw, unit="kWh",
+            usage_type="瓶胚用电", device_name="瓶胚机1",
         )
         cls.mw = EnergyMeter.objects.create(
             code="W-REP-1", name="日报水表", energy_type=etype(EnergyType.WATER),
@@ -7323,10 +7343,14 @@ class DailyEnergyReportTests(TestCase):
             )
 
     def test_日报数字全链路核对(self):
-        # 24 桶小时数据：一线 10/桶、二线 5/桶、辅机 2/桶、水 1/桶、汽 0.5/桶
+        # 24 桶小时数据：一线 10/桶、二线 5/桶、调配 2/桶、冰水 1/桶、高压 0.5/桶、
+        # 瓶胚 3/桶、水 1/桶、汽 0.5/桶
         self._hourly(self.m1, self.DAY, 10)
         self._hourly(self.m2, self.DAY, 5)
         self._hourly(self.ma, self.DAY, 2)
+        self._hourly(self.mi, self.DAY, 1)
+        self._hourly(self.mr, self.DAY, Decimal("0.5"))
+        self._hourly(self.mp, self.DAY, 3)
         self._hourly(self.mw, self.DAY, 1)
         self._hourly(self.ms, self.DAY, Decimal("0.5"))
         S.summarize_days(self.DAY)  # 生成日汇总（产线电力 / 辅机电力 / 车间水汽）
@@ -7356,14 +7380,45 @@ class DailyEnergyReportTests(TestCase):
         self.assertEqual(row["lines"]["W952"]["kwh"], 120.0)
         self.assertEqual(row["lineKwhSubtotal"], 360.0, "线别小计 = 六线之和（含各线瓶胚电表）")
         self.assertEqual(row["lineOutputSubtotal"], 180.0)
-        self.assertEqual(row["auxKwh"], 48.0, "辅机小计 = 辅助计量单元节点日行之和")
-        self.assertEqual(row["totalKwh"], 408.0, "全厂总用电 = 线别小计 + 辅机小计")
+        # ── 辅机分项（v1.14.0）：瓶胚 3×24=72、冰水 1×24=24、高压 0.5×24=12 ──
+        aux = row["aux"]
+        self.assertEqual(aux["preformKwh"], 72.0, "瓶胚只计电量（不算单耗）")
+        self.assertNotIn("preformUnitKwh", aux, "瓶胚没有单耗 —— 产量未接入，现场明确不算")
+        self.assertEqual(aux["iceKwh"], 24.0)
+        self.assertEqual(aux["airKwh"], 12.0)
+        self.assertEqual(aux["auxAllKwh"], 36.0, "辅机整体 = 冰水 + 高低压（不含瓶胚 / 调配）")
+        self.assertEqual(aux["iceUnitKwh"], 0.133, "24 ÷ 180 全厂产量")
+        self.assertEqual(aux["airUnitKwh"], 0.067, "12 ÷ 180")
+        self.assertEqual(aux["auxAllUnitKwh"], 0.2, "36 ÷ 180")
+        # 标准未配置 → 如实 null（界面显示 --，不拿车间标准冒充分项标准）
+        self.assertEqual(body["auxStandards"], {"ice": None, "air": None, "auxAll": None})
+        self.assertEqual(row["auxKwh"], 156.0, "辅机小计 = 全部辅机节点（调配48+冰水24+高压12+瓶胚72）")
+        self.assertEqual(row["totalKwh"], 516.0, "全厂总用电 = 线别小计 + 辅机小计")
         self.assertEqual(row["waterT"], 24.0)
         self.assertEqual(row["steamT"], 12.0)
         self.assertEqual(row["totalOutput"], 180.0)
-        self.assertEqual(row["totalUnitKwh"], 2.267, "408 ÷ 180")
+        self.assertEqual(row["totalUnitKwh"], 2.867, "516 ÷ 180")
         self.assertEqual(row["waterUnitKg"], 133.333, "24t×1000 ÷ 180标箱")
         self.assertEqual(row["steamUnitKg"], 66.667, "12t×1000 ÷ 180标箱")
+
+    def test_日报辅机分项标准对比值随配置下发(self):
+        """配置了冰水 / 高低压 / 辅机整体标准后，auxStandards 原值下发（kWh/标箱）。"""
+        self._hourly(self.mi, self.DAY, 1)
+        S.summarize_days(self.DAY)
+        for cat, value in (
+            (WorkshopStandard.CATEGORY_ICE_WATER, "0.10"),
+            (WorkshopStandard.CATEGORY_AIR, "0.15"),
+            (WorkshopStandard.CATEGORY_AUX_ALL, "0.30"),
+        ):
+            WorkshopStandard.objects.create(
+                energy_type=etype(EnergyType.ELECTRIC), category=cat, value=Decimal(value)
+            )
+        res = Client().get(
+            "/api/admin/report/daily-energy",
+            {"from": self.DAY.isoformat(), "to": self.DAY.isoformat()},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        self.assertEqual(res.json()["auxStandards"], {"ice": 0.1, "air": 0.15, "auxAll": 0.3})
 
     def test_日报参数校验(self):
         c = Client()
@@ -7371,3 +7426,127 @@ class DailyEnergyReportTests(TestCase):
         self.assertEqual(res.status_code, 400)
         res = c.get("/api/admin/report/daily-energy", {"from": "2026-01-01", "to": "2026-12-31"})
         self.assertEqual(res.status_code, 400, "单次最多 92 天")
+
+
+class CompletedHoursTests(TestCase):
+    """v1.14.0：数据上报完整率口径 —— 应报点数按「已结束小时」算（`completed_hours`）。
+
+    现场（2026-12-23）：采集是整点采上一小时，10:00 最多结算到 09:00 那一桶。
+    旧口径按 `started_hours` 算，把正在进行、必然还没有数的当前小时当成
+    「应报未报」，完整率整天被压低一个点位。
+    """
+
+    DAY = datetime(2026, 12, 23).date()  # 生产日 06:00 → 次日 06:00
+
+    def test_completed_hours_整点只算已结束的桶(self):
+        # 10:00：已开始 5 桶（06—10），已结束 4 桶（06—09）
+        now = datetime(2026, 12, 23, 10, 0, 30)
+        self.assertEqual(B.started_hours(self.DAY, now), 5)
+        self.assertEqual(B.completed_hours(self.DAY, now), 4)
+        # 10:59 仍是 4（10 点那桶还没走完）
+        self.assertEqual(B.completed_hours(self.DAY, datetime(2026, 12, 23, 10, 59)), 4)
+        # 11:00 整点：09—10 桶结算 → 5
+        self.assertEqual(B.completed_hours(self.DAY, datetime(2026, 12, 23, 11, 0)), 5)
+        # 06:30：第一桶还在走 → 0
+        self.assertEqual(B.completed_hours(self.DAY, datetime(2026, 12, 23, 6, 30)), 0)
+        # 生产日开始前（05:59）→ 0；生产日结束后（次日 06:01）→ 24
+        self.assertEqual(B.completed_hours(self.DAY, datetime(2026, 12, 23, 5, 59)), 0)
+        self.assertEqual(B.completed_hours(self.DAY, datetime(2026, 12, 24, 6, 1)), 24)
+
+    def test_admin_quality_应报点数不含正在进行的当前小时(self):
+        """现场口径：10 点最多上传到 9 点的数据，不应把 10 点算进应报标准。"""
+        workshop = ProductionLine.default_workshop()
+        line = ProductionLine.objects.create(
+            line_code="W961", line_name="完整率线", node_type=ProductionLine.NODE_LINE, parent=workshop
+        )
+        gw = EnergyGateway.objects.create(
+            code="GW-CH", name="完整率网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        meter = EnergyMeter.objects.create(
+            code="E-CH-01", name="完整率电表", energy_type=etype(),
+            scope=EnergyMeter.SCOPE_LINE, line=line, gateway=gw, unit="kWh",
+        )
+        # 已结束的 4 桶（06—09）都有数；正在走的 10 点桶没有行
+        for i in range(4):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, i)
+            EnergyHourly.objects.create(
+                meter=meter, line=line, energy_type=meter.energy_type,
+                stat_date=stat_date, stat_hour=stat_hour,
+                consumption=Decimal("10"), quality=EnergyHourly.Q_OK,
+            )
+        with mock.patch.object(api, "datetime") as dt:
+            dt.now.return_value = datetime(2026, 12, 23, 10, 0, 30)
+            res = Client().get("/api/admin/quality")
+        self.assertEqual(res.status_code, 200, res.content)
+        row = res.json()[0]
+        self.assertEqual(row["expectPoints"], 4, "10 点只应报 06—09 四个已结束的整点")
+        self.assertEqual(row["receivedPoints"], 4)
+        self.assertEqual(row["rate"], 100.0)
+
+
+class AuxStandardConfigTests(TestCase):
+    """v1.14.0：车间 / 辅机标准单耗配置接口 —— 口径分组（workshop + 冰水/高低压/辅机整体）。
+
+    现场口径：辅机分项只配电（kWh/标箱，用量 ÷ 全厂产量对比）；
+    瓶胚产量未接入只计电量，**不提供**瓶胚标准。
+    """
+
+    def test_get返回车间与辅机分项两组(self):
+        res = Client().get("/api/admin/standard-units/workshop")
+        self.assertEqual(res.status_code, 200, res.content)
+        items = res.json()["items"]
+        workshop = [i for i in items if i["category"] == "workshop"]
+        aux = [i for i in items if i["category"] != "workshop"]
+        self.assertEqual(len(workshop), 3, "车间口径：电 / 水 / 汽三行")
+        self.assertEqual({i["energy"] for i in workshop}, {"ELECTRIC", "WATER", "STEAM"})
+        self.assertEqual(
+            [i["category"] for i in aux],
+            ["ice_water", "air", "aux_all"],
+            "辅机分项：冰水 / 高低压 / 辅机整体，各一行电；无瓶胚",
+        )
+        self.assertTrue(all(i["energy"] == "ELECTRIC" for i in aux))
+        self.assertTrue(all(i["unit"] == "kWh/标箱" for i in aux))
+
+    def test_put按口径分组保存(self):
+        payload = {
+            "values": {
+                "workshop": {"ELECTRIC": "0.60"},
+                "ice_water": {"ELECTRIC": "0.10"},
+                "air": {"ELECTRIC": "0.15"},
+                "aux_all": {"ELECTRIC": "0.30"},
+            }
+        }
+        res = Client().put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["saved"], 4)
+        values = {(i["category"], i["energy"]): i["value"] for i in body["items"]}
+        self.assertEqual(values[("workshop", "ELECTRIC")], 0.6)
+        self.assertEqual(values[("ice_water", "ELECTRIC")], 0.1)
+        self.assertEqual(values[("air", "ELECTRIC")], 0.15)
+        self.assertEqual(values[("aux_all", "ELECTRIC")], 0.3)
+        # services 层读取：workshop_standard 不受分项影响，category_standard 各自取值
+        self.assertEqual(STD.workshop_standard(EnergyType.ELECTRIC), 0.6)
+        self.assertEqual(STD.category_standard(WorkshopStandard.CATEGORY_ICE_WATER), 0.1)
+        self.assertEqual(STD.category_standard(WorkshopStandard.CATEGORY_AIR), 0.15)
+        self.assertEqual(STD.category_standard(WorkshopStandard.CATEGORY_AUX_ALL), 0.3)
+        self.assertIsNone(STD.category_standard(WorkshopStandard.CATEGORY_ICE_WATER, EnergyType.WATER))
+
+    def test_put拒绝未知口径与辅机非电(self):
+        c = Client()
+        res = c.put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps({"values": {"preform": {"ELECTRIC": "1"}}}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400, "瓶胚不提供标准配置（产量未接入，只计电量）")
+        res = c.put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps({"values": {"ice_water": {"WATER": "1"}}}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400, "辅机分项只支持电")

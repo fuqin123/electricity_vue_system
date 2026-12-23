@@ -67,11 +67,32 @@ def workshop_standard(energy_code: str = EnergyType.ELECTRIC) -> float | None:
     水 / 汽（kg/标箱）没有分线实测，未配置时如实返回 None。
     配置值 NULL / 0 视为未标定。
     """
-    row = WorkshopStandard.objects.filter(energy_type__type_code=energy_code).first()
+    row = WorkshopStandard.objects.filter(
+        energy_type__type_code=energy_code,
+        category=WorkshopStandard.CATEGORY_WORKSHOP,
+    ).first()
     if row is not None and row.value is not None and row.value > 0:
         return float(row.value)
     if energy_code == EnergyType.ELECTRIC:
         return _line_average_standard()
+    return None
+
+
+def category_standard(category: str, energy_code: str = EnergyType.ELECTRIC) -> float | None:
+    """某个统计口径（车间 / 冰水 / 高低压 / 辅机整体）的标准单耗（kWh/标箱）。
+
+    v1.14.0：辅机分项标准（冰水 / 高低压 / 辅机整体=冰水+高低压）挂
+    `WorkshopStandard.category`，现场只用 ELECTRIC。未配置 / 0 如实返回 None，
+    绝不回退到车间标准 —— 分项标准与车间标准是两笔账，混用会把
+    「未标定」伪装成「已标定」。
+    """
+    if category == WorkshopStandard.CATEGORY_WORKSHOP:
+        return workshop_standard(energy_code)
+    row = WorkshopStandard.objects.filter(
+        energy_type__type_code=energy_code, category=category
+    ).first()
+    if row is not None and row.value is not None and row.value > 0:
+        return float(row.value)
     return None
 
 
@@ -88,7 +109,9 @@ def _line_average_standard() -> float | None:
 def workshop_standard_map() -> dict[str, float | None]:
     """一次取全三种能源的车间标准（range 接口 / 报表头用），缺配置为 None。"""
     out = {code: None for code in (EnergyType.ELECTRIC, EnergyType.WATER, EnergyType.STEAM)}
-    for row in WorkshopStandard.objects.select_related("energy_type"):
+    for row in WorkshopStandard.objects.filter(
+        category=WorkshopStandard.CATEGORY_WORKSHOP
+    ).select_related("energy_type"):
         if row.value is not None and row.value > 0:
             out[row.energy_type.type_code] = float(row.value)
     # 电未配置时保持旧行为（各线平均），水 / 汽如实 None

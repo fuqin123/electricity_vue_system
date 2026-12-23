@@ -1019,7 +1019,13 @@ class SystemParam(models.Model):
 
 
 class StandardUnitConsumption(models.Model):
-    """标准单耗：按**产线 × 瓶型容量 × 能源类型**维护，单位统一为「能源单位 / 千瓶」。
+    """标准单耗：按**产线 × 瓶型容量 × 能源类型**维护。
+
+    单位（v1.14.0 按现场实际口径修正）：电 kWh/标箱，水 kg/标箱，汽 kg/标箱。
+    现场配置的就是标箱口径的数值（生产库实测：一线电 0.145、二线 0.153，
+    与车间标准 0.56 kWh/标箱 同量级）—— 界面与大屏一律**原值**下发与显示，
+    不再做任何 ×1000 / ÷1000 换算（v1.13.x 曾按「千瓶」口径 ÷1000 显示，
+    0.15 被显示成 0.000，现场无法读数）。
 
     同一产线会切换瓶型（500ml / 550ml / 1L），标准单耗必须带上瓶型容量；
     后台配置页把同一 (line, bottle_capacity) 的电/水/汽三行拼成一行显示。
@@ -1045,7 +1051,7 @@ class StandardUnitConsumption(models.Model):
     )
     value = models.DecimalField(
         "标准单耗", max_digits=14, decimal_places=4, null=True, blank=True,
-        help_text="每千瓶消耗量；NULL=未标定，0 在界面显示为 -",
+        help_text="电 kWh/标箱，水 / 汽 kg/标箱；NULL=未标定，0 在界面显示为 -",
     )
     remark = models.CharField("说明", max_length=200, blank=True, default="")
     updated_at = models.DateTimeField("更新时间", auto_now=True)
@@ -1068,21 +1074,45 @@ class StandardUnitConsumption(models.Model):
 
 
 class WorkshopStandard(models.Model):
-    """车间标准单耗（v1.13.5）—— 车间口径没有瓶型维度，按能源类型一行。
+    """车间 / 辅机标准单耗（v1.13.5 车间口径，v1.14.0 起带 `category`）。
 
     与产线 × 瓶型的 `StandardUnitConsumption` 互补。消费方：
       · 大屏 / 数据中心的「车间目标」电单耗（`standards.workshop_standard`，
         未配置时电退回各线标准平均的旧行为，水 / 汽如实缺数）；
-      · 计量页车间口径单耗图的标准虚线（`/api/energy/range` 下发）。
+      · 计量页车间口径单耗图的标准虚线（`/api/energy/range` 下发）；
+      · v1.14.0 起辅机分项（冰水 / 高低压 / 辅机整体=冰水+高低压）的标准单耗
+        也挂在这张表上（`category` 区分），能源日报按「用量 ÷ 全厂产量」对比
+        实际单耗与标准单耗。**瓶胚没有 category 行**：瓶胚产量未接入，
+        只计用电量、不算单耗（现场口径 2026-12-23）。
     单位与单耗口径一致：电 kWh/标箱，水 / 汽 kg/标箱（v1.8.8 起 kg/箱 口径）。
     NULL / 0 = 未标定；修改即生效，无需重启。
     """
 
-    energy_type = models.OneToOneField(
-        EnergyType, on_delete=models.PROTECT, related_name="workshop_standard", verbose_name="能源类型"
+    #: 车间整体（电 / 水 / 汽三种能源都有）
+    CATEGORY_WORKSHOP = "workshop"
+    #: 辅机分项：冰水（只用于电）
+    CATEGORY_ICE_WATER = "ice_water"
+    #: 辅机分项：高低压（空压，只用于电）
+    CATEGORY_AIR = "air"
+    #: 辅机整体 = 冰水 + 高低压（只用于电；不含瓶胚 / 调配）
+    CATEGORY_AUX_ALL = "aux_all"
+
+    CATEGORY_CHOICES = [
+        (CATEGORY_WORKSHOP, "车间整体"),
+        (CATEGORY_ICE_WATER, "辅机-冰水"),
+        (CATEGORY_AIR, "辅机-高低压"),
+        (CATEGORY_AUX_ALL, "辅机整体(冰水+高低压)"),
+    ]
+
+    category = models.CharField(
+        "统计口径", max_length=20, choices=CATEGORY_CHOICES, default=CATEGORY_WORKSHOP,
+        help_text="workshop 车间整体；ice_water / air / aux_all 为辅机分项（现场只用 ELECTRIC）",
+    )
+    energy_type = models.ForeignKey(
+        EnergyType, on_delete=models.PROTECT, related_name="workshop_standards", verbose_name="能源类型"
     )
     value = models.DecimalField(
-        "车间标准单耗", max_digits=14, decimal_places=4, null=True, blank=True,
+        "标准单耗", max_digits=14, decimal_places=4, null=True, blank=True,
         help_text="电 kWh/标箱，水 / 汽 kg/标箱；NULL / 0 = 未标定",
     )
     updated_at = models.DateTimeField("更新时间", auto_now=True)
@@ -1090,12 +1120,17 @@ class WorkshopStandard(models.Model):
 
     class Meta:
         db_table = "energy_workshop_standard"
-        ordering = ["energy_type__sort"]
-        verbose_name = "车间标准单耗"
-        verbose_name_plural = "车间标准单耗"
+        ordering = ["energy_type__sort", "category"]
+        verbose_name = "车间/辅机标准单耗"
+        verbose_name_plural = "车间/辅机标准单耗"
+        constraints = [
+            models.UniqueConstraint(
+                fields=("energy_type", "category"), name="uniq_workshop_standard_energy_category"
+            )
+        ]
 
     def __str__(self) -> str:
-        return f"车间标准 {self.energy_type.type_code}={self.value}"
+        return f"{self.get_category_display()}标准 {self.energy_type.type_code}={self.value}"
 
 
 class EnergyReviewLog(models.Model):
