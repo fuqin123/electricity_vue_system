@@ -2000,14 +2000,19 @@ def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
     """辅机电表按现场口径分组（v1.14.0，能源日报辅机分项用）。
 
     现场口径（2026-12-23）：
-      · preform  瓶胚（AUX-*PREFORM 节点 / 瓶胚用电）—— 只计用电量，不算单耗
+      · preform  瓶胚（AUX-*PREFORM 节点）—— 只计用电量，不算单耗
         （瓶胚产量未接入），但电量仍计入车间用电与辅机小计；
-      · ice      冰水（辅机节点下 device_name 含「冰水」的电表）；
+      · ice      冰水（空压冰水节点下 device_name 含「冰水」的电表）；
       · air      高低压（空压，device_name 含「高压 / 低压」的电表）；
       · aux_all  辅机整体 = 冰水 + 高低压（= 空压冰水节点全部电表，不含瓶胚 / 调配）。
     调配（AUX-*BLEND）不进任何分项：仍只体现在「辅机用电小计」与车间用电里。
     未识别的辅机电表按「冰水」归类（现场冰水泵 / 主机 / 塔均如此命名），
     保证 aux_all 恒等于空压冰水节点全部电量。
+
+    ⚠ 判定**节点优先、关键词其次**：组合表的 device_name 常带多个关键词
+      （如 E-AUX-3-9「3号高压机+5/6号吹瓶冰水机+2台瓶胚低压机电表」，
+      现场把它归类为「高压」）—— 若先按名称里的「瓶胚」匹配，会把空压冰水
+      节点的组合表误归瓶胚组，瓶胚单耗（不该存在的数）凭空出现。
     """
     groups: dict[str, list[EnergyMeter]] = {"preform": [], "ice": [], "air": []}
     qs = EnergyMeter.objects.filter(
@@ -2018,7 +2023,7 @@ def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
     for m in qs:
         node = (m.line.line_code or "").upper()
         text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
-        if "PREFORM" in node or "瓶胚" in text:
+        if "PREFORM" in node:
             groups["preform"].append(m)
         elif "BLEND" in node or "调配" in text:
             continue

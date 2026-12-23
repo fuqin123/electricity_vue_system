@@ -7420,6 +7420,25 @@ class DailyEnergyReportTests(TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         self.assertEqual(res.json()["auxStandards"], {"ice": 0.1, "air": 0.15, "auxAll": 0.3})
 
+    def test_辅机分组节点优先_组合表名称不串组(self):
+        """组合表 device_name 带多关键词时按节点归类（生产实测 E-AUX-3-9）。
+
+        「3号高压机+5/6号吹瓶冰水机+2台瓶胚低压机电表」挂在空压冰水节点、
+        现场归类「高压」—— 名称里的「瓶胚」不能把它抢进瓶胚组，否则
+        瓶胚会出现本不该有的「标准 / 单耗」（瓶胚只计电量）。
+        """
+        combo = EnergyMeter.objects.create(
+            code="E-REP-COMBO", name="3号高压机+吹瓶冰水机+瓶胚低压机电表",
+            energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=self.aux, gateway=self.gw, unit="kWh",
+            usage_type="辅机用电", device_name="高压",
+        )
+        groups = api._aux_electric_groups()
+        self.assertIn(combo, groups["air"], "空压冰水节点 + 高压关键词 → 高低压组")
+        self.assertNotIn(combo, groups["preform"])
+        self.assertIn(self.mp, groups["preform"], "PREFORM 节点 → 瓶胚组（节点优先）")
+        self.assertNotIn(self.mp, groups["air"], "瓶胚节点电表不进高低压组")
+
     def test_日报参数校验(self):
         c = Client()
         res = c.get("/api/admin/report/daily-energy", {"from": "2026-11-20", "to": "2026-11-19"})
