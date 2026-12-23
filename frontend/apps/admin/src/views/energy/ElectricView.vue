@@ -297,7 +297,7 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         :value="chartStdKwh === null ? '--' : chartStdKwh.toFixed(3)"
         unit="kWh/标箱"
         color="#d7312a"
-        foot="即上方单耗图的标准虚线，随三级筛选口径切换：选线=线标准；辅机/冰水/高低压=分项标准；瓶胚/调配=--（只计电量/无标准）；其余=车间标准。在「能源配置管理 → 标准单耗配置」维护"
+        foot="即单耗图标准虚线 · 随筛选口径切换 · 在「标准单耗配置」维护"
       />
     </div>
 

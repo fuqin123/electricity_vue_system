@@ -7340,6 +7340,84 @@ class WorkshopStandardTests(TestCase):
         # 产线单表 → 该线标准（与 scope=line 同口径；本线未配置 → None，不拿车间标准顶）
         self.assertIsNone(std_of(meter=self.meter.code), "产线单表 → 线标准（未配置为 None）")
 
+    def test_range绑定树冰水设备组含产线冰水表也给冰水标准(self):
+        """B-577 返修：绑定树「冰水机」设备绑了产线节点的冰水机表（生产实测）。
+
+        生产绑定树 TYPE 3「辅机用电」的「冰水机」设备 = 5 台空压冰水节点冰水表
+        + E-A5-03（五线冰水机电表，挂 W104、usage_type=生产线用电）。选「冰水机」
+        或「辅机用电 · 全部设备」时，现场要的就是冰水 / 辅机整体口径，标准虚线
+        不能因为混入这块产线表就退回车间标准 —— 放宽版归类按设备语义关键词
+        （E-A5-03 名称含「冰水」）把它算进冰水分项。
+        """
+        from apps.energy.models import (
+            MeterBindingAssignment,
+            MeterBindingDevice,
+            MeterBindingType,
+            MeterBindingWorkshop,
+        )
+
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), defaults={"value": Decimal("0.56")}
+        )
+        for cat, value in (
+            (WorkshopStandard.CATEGORY_ICE_WATER, "0.10"),
+            (WorkshopStandard.CATEGORY_AIR, "0.15"),
+            (WorkshopStandard.CATEGORY_AUX_ALL, "0.30"),
+        ):
+            WorkshopStandard.objects.update_or_create(
+                energy_type=etype(EnergyType.ELECTRIC), category=cat,
+                defaults={"value": Decimal(value)},
+            )
+        aux_node = ProductionLine.objects.create(
+            line_code="W-AUX-STD", line_name="辅机单元", node_type=ProductionLine.NODE_AUX, parent=self.ws
+        )
+        mi = EnergyMeter.objects.create(
+            code="E-WSICE", name="标准冰水电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=aux_node, gateway=self.gw, unit="kWh",
+            usage_type="辅机用电", device_name="冰水机",
+        )
+        ma = EnergyMeter.objects.create(
+            code="E-WSAIR", name="标准高压电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=aux_node, gateway=self.gw, unit="kWh",
+            usage_type="辅机用电", device_name="高压机",
+        )
+        # 产线节点上的冰水机表（生产实测 E-A5-03 同款：挂线、usage_type=生产线用电）
+        line2 = ProductionLine.objects.create(
+            line_code="W902", line_name="标准二线", node_type=ProductionLine.NODE_LINE, parent=self.ws
+        )
+        mi_line = EnergyMeter.objects.create(
+            code="E-WSICE2", name="二线冰水机电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=line2, gateway=self.gw, unit="kWh",
+            usage_type="生产线用电", device_name="冰水机",
+        )
+        bws = MeterBindingWorkshop.objects.create(name="标准绑定车间")
+        btype = MeterBindingType.objects.create(workshop=bws, energy_type=etype(EnergyType.ELECTRIC), name="辅机用电")
+        dev_ice = MeterBindingDevice.objects.create(type=btype, name="冰水机")
+        dev_air = MeterBindingDevice.objects.create(type=btype, name="高压_低压机")
+        for dev, m in ((dev_ice, mi), (dev_ice, mi_line), (dev_air, ma)):
+            MeterBindingAssignment.objects.create(device=dev, meter=m)
+        client = Client()
+        base = {"date": self.DAY.isoformat(), "granularity": "hour", "kind": "elec"}
+
+        def std_of(**extra):
+            res = client.get("/api/energy/range", {**base, **extra})
+            self.assertEqual(res.status_code, 200, res.content)
+            return res.json()["unitConsumption"].get("standard")
+
+        self.assertEqual(
+            std_of(binding=dev_ice.id), 0.1,
+            "绑定树「冰水机」设备（含产线冰水表）→ 冰水标准，不退车间 0.56",
+        )
+        self.assertEqual(
+            std_of(bindingType=btype.id), 0.3,
+            "辅机用电全部设备（冰水+高压+产线冰水表）→ 辅机整体标准",
+        )
+        self.assertEqual(std_of(binding=dev_air.id), 0.15, "高压设备组 → 高低压标准")
+        self.assertEqual(
+            std_of(meter=mi_line.code), 0.1,
+            "产线节点的冰水机单表 → 按语义给冰水标准",
+        )
+
 
 class DailyEnergyReportTests(TestCase):
     """v1.13.5：能源日报 —— 各线每日用电/产量/电单耗 + 线别小计（含瓶胚）

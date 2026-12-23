@@ -2061,21 +2061,51 @@ def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
     return groups
 
 
+def _standard_meter_category(m: EnergyMeter) -> str:
+    """标准虚线判定的**放宽版**归类（v1.14.0 B-577 返修）。
+
+    与 `_aux_meter_category`（日报分项，节点优先、只认辅机节点）不同：
+    计量绑定树允许把**产线节点上的设备表**绑进辅机设备组 —— 生产实测
+    「冰水机」设备组里有 E-A5-03（五线冰水机电表，挂 W104、usage_type=
+    生产线用电）。选这个设备组看用量时，现场要的就是冰水口径，标准虚线
+    应该给冰水标准。所以这里按**设备语义关键词**归类，不卡节点：
+
+      ice / air / preform / blend 同日报口径；
+      other = 生产线 / 吹瓶机等不属于任何分项的表（判定为「非辅机口径」）。
+
+    关键词顺序：调配 → 高压/低压 → 瓶胚 → 冰水（E-AUX-3-9 名称同时含
+    「高压」「瓶胚」，现场归「高压」，高压必须先判）。
+    """
+    text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
+    node = (m.line.line_code or "").upper() if m.line_id else ""
+    if "BLEND" in node or "调配" in text:
+        return "blend"
+    if "高压" in text or "低压" in text:
+        return "air"
+    if "瓶胚" in text:
+        return "preform"
+    if "冰水" in text:
+        return "ice"
+    if m.line is not None and m.line.node_type == ProductionLine.NODE_AUX:
+        return "ice"  # 辅机节点上未识别的表按冰水兜底（现场冰水泵 / 主机 / 塔）
+    return "other"
+
+
 def _aux_standard_category_for(codes: list[str]) -> tuple[str | None, bool]:
     """按本次查询命中的计量点编码判断该用哪个辅机标准口径。
 
     返回 `(category, aux_only)`：
       · category = WorkshopStandard.category（ice_water / air / aux_all）或 None；
-      · aux_only = 命中集合是否**全部**落在辅机节点（纯辅机口径）。
+      · aux_only = 命中集合是否整体属于辅机分项语义（用于区分回退方式）。
 
-    判定：
-      · 命中为空 / 有非电表 / 混有产线节点表（如选「生产线用电」多线聚合，
-        或单线口径）→ (None, False) —— 调用方回退既有口径（线标准 / 车间标准）；
+    判定（分类用放宽版 `_standard_meter_category`，绑定树混入的产线冰水机
+    表如 E-A5-03 按冰水算 —— 现场反馈 2026-12-23）：
+      · 含生产线 / 吹瓶机等 other 表（选「生产线用电」多线聚合、产线单表、
+        线节点选择等）→ (None, False) —— 回退既有口径（线标准 / 车间标准）；
       · 全部冰水 → (ice_water, True)；全部高低压 → (air, True)；
-        冰水 + 高低压混合（= 选「辅机用电」或空压冰水节点）→ (aux_all, True)；
-      · 纯辅机但混入瓶胚 / 调配 → (None, True) —— 调用方下发 **null** 且不回退
-        车间标准：瓶胚只计电量、调配没有标准，画车间 0.56 的虚线只会误导
-        （现场反馈 2026-12-23）。
+        冰水 + 高低压混合（= 选「辅机用电」全部设备或空压冰水节点）→ (aux_all, True)；
+      · 纯辅机语义但混入瓶胚 / 调配 → (None, True) —— 下发 **null** 且不回退
+        车间标准：瓶胚只计电量、调配没有标准，画车间 0.56 的虚线只会误导。
     """
     if not codes:
         return None, False
@@ -2086,16 +2116,11 @@ def _aux_standard_category_for(codes: list[str]) -> tuple[str | None, bool]:
         return None, False
     cats: set[str] = set()
     for m in meters:
-        if (
-            m.energy_type.type_code != EnergyType.ELECTRIC
-            or m.line is None
-            or m.line.node_type != ProductionLine.NODE_AUX
-        ):
+        if m.energy_type.type_code != EnergyType.ELECTRIC:
             return None, False
-        cat = _aux_meter_category(m)
-        if cat is None:
-            return None, True
-        cats.add(cat)
+        cats.add(_standard_meter_category(m))
+    if "other" in cats:
+        return None, False
     if cats == {"ice"}:
         return WorkshopStandard.CATEGORY_ICE_WATER, True
     if cats == {"air"}:
