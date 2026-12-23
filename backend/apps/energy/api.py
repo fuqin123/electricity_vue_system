@@ -2040,7 +2040,11 @@ def _kwh_by_day(
     """一组电表按生产日合计电量（宽容口径：只累加 SUMMABLE 行，缺表不否决整天）。
 
     与日报的线别小计同一口径（B-563：有值的行求和，偏小值好过整列空白）。
-    一次查询取完整区间后按生产日序号分桶，避免逐日逐组打 92 次聚合。
+    一次查询取完整区间后按「该行归属的生产日」分桶，避免逐日逐组打 92 次聚合。
+    ⚠ 分桶必须用 `day_of_hour`（按小时归属生产日），不能用 `hour_index(from_d, …)`
+      —— 那只认 from_d 一个生产日，跨天区间里 to_d 当天（及其次日凌晨 0—5 点）
+      的行全被当界外丢掉，表现为「日报今天之前的辅机分项有数、当天全是 --」
+      （v1.14.0 部署实测修复）。
     """
     out: dict[date_cls, Decimal] = {}
     if not meters or from_d > to_d:
@@ -2052,10 +2056,9 @@ def _kwh_by_day(
         consumption__isnull=False,
     ).values_list("stat_date", "stat_hour", "consumption")
     for sd, sh, c in rows:
-        idx = B.hour_index(from_d, sd, sh)
-        if idx is None:
+        day = B.day_of_hour(sd, sh)
+        if day is None or not (from_d <= day <= to_d):
             continue
-        day = from_d + timedelta(days=idx // 24)
         out[day] = out.get(day, Decimal(0)) + Decimal(c)
     return out
 

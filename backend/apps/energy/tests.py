@@ -7439,6 +7439,28 @@ class DailyEnergyReportTests(TestCase):
         self.assertIn(self.mp, groups["preform"], "PREFORM 节点 → 瓶胚组（节点优先）")
         self.assertNotIn(self.mp, groups["air"], "瓶胚节点电表不进高低压组")
 
+    def test_日报跨天区间辅机分项按生产日分桶(self):
+        """跨天区间（部署实测暴露）：to_d 当天的辅机分项不能因为分桶越界变 null。
+
+        `_kwh_by_day` 此前用 `hour_index(from_d, …)` 分桶，它只认 from_d 一个
+        生产日 —— 查 12-22~12-23 两天时，12-23 当天（stat_date=12-23 时 ≥6 与
+        12-24 凌晨 0—5）的行全被丢掉，日报「今天」的辅机分项整列 --。
+        """
+        # 12-21：冰水 2/桶 ×24 = 48；12-22：冰水 1/桶 ×24 = 24
+        self._hourly(self.mi, self.DAY, 2)  # DAY = 2026-11-20（测试锚定日）
+        day2 = self.DAY + timedelta(days=2)
+        self._hourly(self.mi, day2, 1)
+        res = Client().get(
+            "/api/admin/report/daily-energy",
+            {"from": self.DAY.isoformat(), "to": day2.isoformat()},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        rows = {r["day"]: r for r in res.json()["days"]}
+        self.assertEqual(rows[self.DAY.isoformat()]["aux"]["iceKwh"], 48.0)
+        # DAY+1 完全没数 → None（不补 0）；DAY+2 有数 → 24
+        self.assertIsNone(rows[(self.DAY + timedelta(days=1)).isoformat()]["aux"]["iceKwh"])
+        self.assertEqual(rows[day2.isoformat()]["aux"]["iceKwh"], 24.0, "to_d 当天必须按 day_of_hour 归桶")
+
     def test_日报参数校验(self):
         c = Client()
         res = c.get("/api/admin/report/daily-energy", {"from": "2026-11-20", "to": "2026-11-19"})
