@@ -194,10 +194,17 @@ export function unitKwhCompareOption(
   rows: { lineCode: string; lineName: string; unitKwh: number | null; standardUnitKwh?: number | null }[],
   target: number | null,
 ): EChartsOption {
-  const sorted = [...rows].sort((a, b) => {
-    if (a.unitKwh === null) return 1;
-    if (b.unitKwh === null) return -1;
-    return a.unitKwh - b.unitKwh;
+  // v1.14.0 口径统一：实际值（接口 unitKwh，kWh/千标箱）÷1000 换成 kWh/标箱，
+  // 与标准值（现场按 kWh/标箱 配置）同量级才能比较 —— 此前直接拿 147.6 和
+  // 0.145 比，六条线全被判成「超标（红）」，tooltip 也显示成 147.600 kWh/标箱。
+  const prepared = rows.map((r) => ({
+    ...r,
+    actual: r.unitKwh === null ? null : r.unitKwh / 1000,
+  }));
+  const sorted = [...prepared].sort((a, b) => {
+    if (a.actual === null) return 1;
+    if (b.actual === null) return -1;
+    return a.actual - b.actual;
   });
 
   return {
@@ -244,7 +251,7 @@ export function unitKwhCompareOption(
         barMaxWidth: 16,
         data: sorted.map((r) => {
           const std = r.standardUnitKwh ?? target;
-          return r.unitKwh === null
+          return r.actual === null
             ? {
                 // 产量未接入：给 null（柱不画），标签单独显示「--」
                 value: null,
@@ -253,12 +260,12 @@ export function unitKwhCompareOption(
                 label: { show: true, formatter: "--", color: C.slate },
               }
             : {
-                value: +r.unitKwh.toFixed(3),
+                value: +r.actual.toFixed(3),
                 name: r.lineName,
                 standard: std,
                 itemStyle: {
                   borderRadius: [0, 2, 2, 0],
-                  color: std !== null && std !== undefined && r.unitKwh > std ? C.red : C.green,
+                  color: std !== null && std !== undefined && r.actual > std ? C.red : C.green,
                 },
               };
         }),
@@ -494,6 +501,10 @@ export function energyCumulativeOption(
  *
  * 水单耗已扣成本水；成本水缺失的日期单耗为 null，线在这里断开，不补 0。
  * 产量未接入时整根产量轴隐藏，图例同步少一项。
+ * v1.14.0：补上车间水标准单耗（kg/标箱）虚线 —— 单耗轴上的橙色虚线
+ * （与电计量页同款）；未标定（null）不画。带标准线时必须把轴 max 抬到
+ * 盖过标准值（留 15% 余量），否则 markLine 画在网格外，看起来就是
+ * 「没有虚线」（v1.13.3 生产实测的同一类坑）。
  */
 export function unitConsumptionOption(
   labels: string[],
@@ -501,10 +512,12 @@ export function unitConsumptionOption(
   unitKg: (number | null)[],
   outputCases: (number | null)[] = [],
   outputUnit = "标箱",
-  color = "#387bff"
+  color = "#387bff",
+  standard: number | null = null
 ): EChartsOption {
   const xs = labels.map((l) => (l.length > 7 ? l.slice(5) : l));
   const showOutput = hasValue(outputCases);
+  const hasStandard = standard !== null && standard > 0;
   // 所有计算得到的数值统一保留 3 位小数（v1.8.8）
   const fmt = (v: number | null | undefined) =>
     v === null || v === undefined ? "--" : Number(v).toFixed(3);
@@ -541,6 +554,23 @@ export function unitConsumptionOption(
     symbolSize: 5,
     lineStyle: { width: 2, color: UNIT_COLOR },
     itemStyle: { color: UNIT_COLOR, borderColor: "#ffffff", borderWidth: 1.5 },
+    ...(hasStandard
+      ? {
+          markLine: {
+            silent: true,
+            symbol: "none",
+            lineStyle: { type: "dashed" as const, width: 1.6, color: STANDARD_COLOR },
+            label: {
+              formatter: `标准 ${Number(standard).toFixed(3)}`,
+              position: "insideEndTop" as const,
+              color: STANDARD_COLOR,
+              fontSize: 11,
+              fontFamily: FONT,
+            },
+            data: [{ yAxis: Number(standard) }],
+          },
+        }
+      : {}),
   });
 
   const yAxis: Record<string, unknown>[] = [
@@ -560,6 +590,9 @@ export function unitConsumptionOption(
     offset: showOutput ? 56 : 0,
     min: 0,
     splitLine: { show: false },
+    ...(hasStandard
+      ? { max: (v: { max: number }) => Math.max(v.max, Number(standard) * 1.15) }
+      : {}),
   });
 
   return {

@@ -94,6 +94,25 @@ const costEmpty = computed(
  */
 const unitData = ref<UnitConsumptionResult | null>(null);
 const unitLoading = ref(false);
+/**
+ * 车间水标准单耗（kg/标箱，v1.14.0）：水单耗图的标准虚线数据源。
+ * 与配置页「车间整体 · 水」同源（WorkshopStandard，category=workshop）；
+ * 未标定为 null，图上不画虚线。
+ */
+const waterStandard = ref<number | null>(null);
+const waterStandardLoaded = ref(false);
+
+async function loadWaterStandard() {
+  try {
+    const data = await adminApi.getWorkshopStandardUnits();
+    const hit = data.items.find((it) => it.category === 'workshop' && it.energy === 'WATER');
+    waterStandard.value = hit?.value ?? null;
+  } catch {
+    waterStandard.value = null; // 配置读不到时只是不画虚线，不影响单耗主图
+  } finally {
+    waterStandardLoaded.value = true;
+  }
+}
 const unitRows = computed(() => {
   const d = unitData.value;
   if (!d) return [];
@@ -131,7 +150,10 @@ const unitOption = computed(() =>
         unitData.value.labels,
         unitNetValues.value,
         unitData.value.unitKg,
-        unitData.value.outputCases
+        unitData.value.outputCases,
+        '标箱',
+        '#387bff',
+        waterStandard.value
       )
     : null
 );
@@ -193,6 +215,7 @@ async function loadUnit() {
   } finally {
     unitLoading.value = false;
   }
+  if (!waterStandardLoaded.value) void loadWaterStandard();
 }
 
 /**

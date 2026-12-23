@@ -26,16 +26,44 @@ const saving = ref(false);
 
 const filters = reactive({ workshop: '', line: '', capacity: '' });
 
-/* ── 车间标准单耗（v1.13.5）：车间口径没有瓶型维度，按能源一行，可配置 ── */
+/* ── 车间 / 辅机标准单耗（v1.13.5 车间口径；v1.14.0 增辅机分项）──
+ * workshop = 车间整体（电/水/汽）；ice_water / air / aux_all = 辅机分项（只配电，
+ * 日报辅机分项的标准对比列读这里）。瓶胚只计电量、不配标准（产量未接入）。 */
 const wsItems = ref<WorkshopStandardItem[]>([]);
-const wsValues = reactive({ ELECTRIC: '', WATER: '', STEAM: '' } as Record<string, string>);
+const wsValues = reactive<Record<string, Record<string, string>>>({});
 const wsSaving = ref(false);
+
+const wsGroups = computed(() => [
+  {
+    key: 'workshop',
+    title: '车间整体',
+    hint: '大屏「车间目标」与计量页车间口径的标准虚线读这里',
+    items: wsItems.value.filter((it) => it.category === 'workshop')
+  },
+  {
+    key: 'aux',
+    title: '辅机分项（只配电）',
+    hint: '能源日报辅机分项的标准对比列读这里；瓶胚只计电量，不配标准',
+    items: wsItems.value.filter((it) => it.category !== 'workshop')
+  }
+]);
 
 function fillWsValues(items: WorkshopStandardItem[]) {
   wsItems.value = items;
   for (const it of items) {
-    wsValues[it.energy] = it.value === null ? '' : String(it.value);
+    wsValues[it.category] = wsValues[it.category] ?? {};
+    wsValues[it.category][it.energy] = it.value === null ? '' : String(it.value);
   }
+}
+
+/** el-input 的 v-model 不能写可选链（编译后不是合法赋值目标），给一对显式读写 */
+function wsValue(category: string, energy: string): string {
+  return wsValues[category]?.[energy] ?? '';
+}
+
+function setWsValue(category: string, energy: string, v: string) {
+  wsValues[category] = wsValues[category] ?? {};
+  wsValues[category][energy] = v;
 }
 
 function loadWorkshopStandards() {
@@ -46,25 +74,26 @@ function loadWorkshopStandards() {
 }
 
 async function saveWorkshop() {
-  const values: Record<string, string | null> = {};
+  const values: Record<string, Record<string, string | null>> = {};
   for (const it of wsItems.value) {
-    const raw = (wsValues[it.energy] ?? '').trim();
+    const raw = (wsValues[it.category]?.[it.energy] ?? '').trim();
+    values[it.category] = values[it.category] ?? {};
     if (raw === '') {
-      values[it.energy] = null;
+      values[it.category][it.energy] = null;
       continue;
     }
     const num = Number(raw);
     if (!Number.isFinite(num) || num < 0) {
-      ElMessage.warning(`车间${it.name}标准单耗必须是非负数字或留空`);
+      ElMessage.warning(`${it.categoryLabel}${it.name}标准单耗必须是非负数字或留空`);
       return;
     }
-    values[it.energy] = raw;
+    values[it.category][it.energy] = raw;
   }
   wsSaving.value = true;
   try {
     const data = await adminApi.saveWorkshopStandardUnits(values);
     fillWsValues(data.items);
-    ElMessage.success('车间标准单耗已保存，图表与目标线即时生效');
+    ElMessage.success('标准单耗已保存，图表 / 目标线 / 日报标准列即时生效');
   } catch (e) {
     ElMessage.error((e as Error).message);
   } finally {
@@ -233,27 +262,36 @@ onMounted(() => {
       show-icon
       class="mb-16"
       title="标准单耗配置"
-      description="一行对应「产线 + 瓶型容量」。单耗为 0 或未配置时显示 -，不会画成 0 目标线。水/汽目前只有车间总表，分线标准仅作为后续分线计量配置，不代表已有分线实测。"
+      description="一行对应「产线 + 瓶型容量」，单位为标箱口径（电 kWh/标箱，水/汽 kg/标箱），与大屏 / 日报显示一致，按实际数值填写即可。单耗为 0 或未配置时显示 -，不会画成 0 目标线。水/汽目前只有车间总表，分线标准仅作为后续分线计量配置，不代表已有分线实测。"
     />
 
     <el-card shadow="never" class="mb-16">
       <template #header>
         <div class="ws-head">
-          <span>车间标准单耗</span>
-          <span class="ws-hint">车间口径没有瓶型维度，按能源一行；大屏「车间目标」与计量页车间口径的标准虚线读这里</span>
+          <span>车间 / 辅机标准单耗</span>
+          <span class="ws-hint">车间口径没有瓶型维度；辅机分项（冰水 / 高低压 / 整体）供能源日报对比；瓶胚只计电量，不配标准</span>
         </div>
       </template>
-      <div class="ws-row">
-        <div v-for="it in wsItems" :key="it.energy" class="ws-item">
-          <span class="ws-label">{{ it.name }}标准单耗（{{ it.unit }}）</span>
-          <el-input
-            v-model="wsValues[it.energy]"
-            :placeholder="it.value === null ? '未标定' : String(it.value)"
-            clearable
-            style="width: 160px"
-          />
+      <div v-for="g in wsGroups" :key="g.key" class="ws-group">
+        <div class="ws-group__title">
+          <span>{{ g.title }}</span>
+          <span class="ws-hint">{{ g.hint }}</span>
         </div>
-        <el-button type="primary" :loading="wsSaving" @click="saveWorkshop">保存车间标准</el-button>
+        <div class="ws-row">
+          <div v-for="it in g.items" :key="`${it.category}-${it.energy}`" class="ws-item">
+            <span class="ws-label">{{ it.categoryLabel }}标准单耗（{{ it.unit }}）</span>
+            <el-input
+              :model-value="wsValue(it.category, it.energy)"
+              :placeholder="it.value === null ? '未标定' : String(it.value)"
+              clearable
+              style="width: 160px"
+              @update:model-value="(v: string) => setWsValue(it.category, it.energy, v)"
+            />
+          </div>
+        </div>
+      </div>
+      <div class="ws-actions">
+        <el-button type="primary" :loading="wsSaving" @click="saveWorkshop">保存标准</el-button>
       </div>
     </el-card>
 
@@ -353,17 +391,17 @@ onMounted(() => {
         </el-form-item>
         <el-form-item label="电标准单耗">
           <el-input v-model="dialog.values.ELECTRIC" placeholder="留空 = 未配置" clearable>
-            <template #append>kWh/千瓶</template>
+            <template #append>kWh/标箱</template>
           </el-input>
         </el-form-item>
         <el-form-item label="水标准单耗">
           <el-input v-model="dialog.values.WATER" placeholder="留空 = 未配置" clearable>
-            <template #append>m³/千瓶</template>
+            <template #append>kg/标箱</template>
           </el-input>
         </el-form-item>
         <el-form-item label="汽标准单耗">
           <el-input v-model="dialog.values.STEAM" placeholder="留空 = 未配置" clearable>
-            <template #append>t/千瓶</template>
+            <template #append>kg/标箱</template>
           </el-input>
         </el-form-item>
         <el-form-item label="说明">
@@ -401,9 +439,20 @@ onMounted(() => {
 }
 .ws-head { display: flex; align-items: baseline; gap: 12px; }
 .ws-hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.ws-group { margin-bottom: 4px; }
+.ws-group__title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  margin-bottom: 10px;
+}
 .ws-row { display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
 .ws-item { display: flex; align-items: center; gap: 8px; }
 .ws-label { font-size: 13px; color: var(--el-text-color-regular); }
+.ws-actions { margin-top: 12px; }
 .filters {
   display: flex;
   align-items: center;
