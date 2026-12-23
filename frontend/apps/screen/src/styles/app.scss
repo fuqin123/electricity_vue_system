@@ -242,26 +242,12 @@ html, body {
 .legend__i--area  { width: 16px; height: 9px; border-radius: 2px; background: linear-gradient(180deg, rgba(0,176,244,.75), rgba(88,101,242,.25)); }
 
 /* ══════════════════════════════════════════════════════════════
-   环形仪表
+   单位电耗数字块（v1.14.0：替代原环形仪表，见 .unit-now）
    ══════════════════════════════════════════════════════════════ */
-.gauge { position: relative; width: 150px; height: 150px; flex: 0 0 150px; }
-.gauge__svg { width: 150px; height: 150px; display: block; }
-.gauge__track { fill: none; stroke: rgba(255,255,255,.09); stroke-width: 12; }
-.gauge__arc {
-  fill: none; stroke: url(#gaugeGrad); stroke-width: 12; stroke-linecap: round;
-  transition: stroke-dasharray .9s cubic-bezier(.22,.8,.3,1);
-}
-.gauge__inner { fill: none; stroke: rgba(0,176,244,.18); stroke-width: 1; stroke-dasharray: 2 4; }
-.gauge__center {
-  position: absolute; inset: 46px 0 auto; height: 58px;
-  display: flex; flex-direction: column; align-items: center; gap: 2px;
-}
-.gauge__center b { font-family: var(--font-num); font-size: 26px; font-weight: 600; color: #fff; line-height: 1.1; }
-.gauge__center span { font-size: 10px; color: var(--t4); }
 
 /**
  * 单位电耗占位（产量数据源未接入时替代仪表）
- * 尺寸与 .gauge 对齐，避免面板高度跳动。
+ * 尺寸与 .unit-now 对齐，避免面板高度跳动。
  */
 .nodata-ring {
   width: 150px; height: 150px; flex: 0 0 150px;
@@ -274,6 +260,25 @@ html, body {
 .nodata-ring b { font-family: var(--font-num); font-size: 26px; font-weight: 600; color: var(--amber); line-height: 1.1; }
 .nodata-ring span { font-size: 11px; color: var(--t3); }
 .nodata-ring em { font-size: 9px; font-style: normal; color: var(--t5); line-height: 1.5; }
+
+/**
+ * v1.14.0：左上角「本生产日综合单位电耗」直显当前实际单耗的数字块
+ * （替代原环形仪表 —— 目标 ÷1000 口径错误 + 达成环被现场误读为故障）。
+ * 尺寸沿用 .gauge 的占位，避免面板高度跳动。
+ */
+.unit-now {
+  width: 150px; height: 150px; flex: 0 0 150px;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px;
+  border-radius: 50%;
+  border: 1px dashed rgba(0, 176, 244, .28);
+  background: radial-gradient(circle at 50% 45%, rgba(0, 176, 244, .12), transparent 70%);
+  text-align: center;
+}
+.unit-now__value {
+  font-family: var(--font-num); font-size: 27px; font-weight: 600; color: #fff; line-height: 1.1;
+}
+.unit-now__value.is-empty { color: var(--amber); }
+.unit-now__unit { font-size: 10px; color: var(--t4); }
 
 /* ══════════════════════════════════════════════════════════════
    KV 列表 / 数据行

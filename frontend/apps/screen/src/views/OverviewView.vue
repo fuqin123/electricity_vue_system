@@ -25,13 +25,12 @@ import {
   type TrendDim,
   type WorkshopData
 } from '@eep/shared';
-import { overviewLinesCompareOption, overviewTrendOption, OVERVIEW_TREND, todayChartOption } from '@/charts';
+import { overviewLinesCompareOption, overviewTrendOption, OVERVIEW_TREND, unitByHourChartOption } from '@/charts';
 import { useEnergyStore } from '@/stores/energy';
 import type { KpiCard } from '@/utils/types';
 import TopBar from '@/components/TopBar.vue';
 import PanelBox from '@/components/PanelBox.vue';
 import ChartBox from '@/components/ChartBox.vue';
-import GaugeRing from '@/components/GaugeRing.vue';
 import DeltaText from '@/components/DeltaText.vue';
 import LineList from '@/components/LineList.vue';
 import UtilityPanel from '@/components/UtilityPanel.vue';
@@ -62,22 +61,27 @@ const DIM_NOTE: Record<TrendDim, string> = {
   时: '每柱＝1 小时 · 本生产日 24 小时（06:00—次日06:00） · 车间合计'
 };
 
-/* ── 综合单位电耗仪表 ─────────────────────────────────── */
+/* ── 本生产日综合单位电耗 ─────────────────────────────── */
 /**
- * v1.13.0：左上角仪表改为**实时车间电单耗**（最近一个已结束小时的
- * 车间电 ÷ 车间产量，后端 realtimeUnitKwh，与后台车间电计量同口径），
- * 不再用「今日累计单耗」—— 累计值被早盘的低产时段拉住，午后变化很钝。
+ * v1.14.0：现场要求本面板只显示「目前的实际单耗」—— 取实时车间电单耗
+ * （最近一个已结束小时的 车间电 ÷ 车间产量，后端 realtimeUnitKwh，与后台
+ * 车间电计量同口径；实时值算不出时退回今日累计），接口值是 kWh/千标箱，
+ * ÷1000 换成 kWh/箱。不再画目标 / 达成环：此前目标值被按「千瓶」口径
+ * ÷1000 显示成 0.001，环形达成度随之失真，现场反馈「数据存在问题」。
  */
-const gauge = computed(() => ({
-  actual:
-    ws.value?.realtimeUnitKwh !== null && ws.value?.realtimeUnitKwh !== undefined
-      ? ws.value.realtimeUnitKwh / 1000
-      : (ws.value?.today.unitKwh ?? 0) / 1000,
-  target: ws.value?.targetUnitKwh === null ? null : (ws.value?.targetUnitKwh ?? 0) / 1000,
-  yesterday: (ws.value?.yesterday.unitKwh ?? 0) / 1000
-}));
-const gaugeTargetText = computed(() =>
-  gauge.value.target === null ? '标准未标定' : `目标 ${gauge.value.target.toFixed(3)} kWh/箱`
+const currentUnit = computed<number | null>(() => {
+  const w = ws.value;
+  if (!w) return null;
+  const raw =
+    w.realtimeUnitKwh !== null && w.realtimeUnitKwh !== undefined
+      ? w.realtimeUnitKwh
+      : w.today.unitKwh;
+  return raw === null || raw === undefined ? null : raw / 1000;
+});
+const currentUnitNote = computed(() =>
+  currentUnit.value === null
+    ? '车间合计 · 单耗暂算不出（产量或用电缺数）'
+    : '车间合计 · 实时单耗（最近一个已结束小时）'
 );
 
 /* ── KPI 卡 ───────────────────────────────────────────── */
@@ -143,8 +147,9 @@ const kpiCards = computed<KpiCard[]>(() => {
 const trendUnits = computed(() => OVERVIEW_TREND[dim.value]);
 const trendOption = computed(() => (ws.value ? overviewTrendOption(ws.value, dim.value) : null));
 const compareOption = computed(() => (ws.value ? overviewLinesCompareOption(ws.value) : null));
+/** v1.14.0：右上角改分时单耗 —— 标准虚线用车间标准（kWh/标箱 原值） */
 const todayOption = computed(() =>
-  ws.value ? todayChartOption(ws.value.hours, ws.value.ongoingHour ?? -1) : null
+  ws.value ? unitByHourChartOption(ws.value.hours, ws.value.ongoingHour ?? -1, ws.value.targetUnitKwh) : null
 );
 
 </script>
@@ -184,25 +189,17 @@ const todayOption = computed(() =>
     >
       <!-- ══════ 左列 ══════ -->
       <div class="col">
+        <!-- v1.14.0：现场要求本面板只显示目前的实际单耗（数字），不再画目标 / 达成环 -->
         <PanelBox title="本生产日综合单位电耗" height="var(--l1)">
           <template #note>
-            <span class="panel__note">
-              车间合计 · {{ prodOn ? gaugeTargetText : '产量未接入，暂不计算' }}
-            </span>
+            <span class="panel__note">{{ currentUnitNote }}</span>
           </template>
           <div class="panel__body panel__body--row gap-lg">
-            <GaugeRing
-              v-if="prodOn"
-              :actual="gauge.actual"
-              :target="gauge.target"
-              :yesterday="gauge.yesterday"
-            />
-            <!-- 产量未接入：单位电耗 = 电量 / 产量，分母为 0 算不出来。
-                 这里必须给占位，**不能**兜底成 0 —— 0 kWh/千瓶 会被读成「能效完美」。 -->
-            <div v-else class="nodata-ring">
-              <b>--</b>
-              <span>产量未接入</span>
-              <em>单位电耗 = 用电量 ÷ 产量<br />产量数据源待改造</em>
+            <div class="unit-now">
+              <b class="unit-now__value" :class="{ 'is-empty': currentUnit === null }">
+                {{ currentUnit === null ? '--' : currentUnit.toFixed(3) }}
+              </b>
+              <span class="unit-now__unit">kWh/箱</span>
             </div>
             <ul class="kv">
               <li>
@@ -288,7 +285,8 @@ const todayOption = computed(() =>
 
       <!-- ══════ 右列 ══════ -->
       <div class="col">
-        <PanelBox title="本生产日分时产量与电耗" height="var(--r1)" body-class="panel__body--col">
+        <!-- v1.14.0：现场要求改为分时实际单耗 + 标准单耗虚线（原为分时产量与电耗） -->
+        <PanelBox title="本生产日分时单耗（实际 / 标准）" height="var(--r1)" body-class="panel__body--col">
           <ChartBox :option="todayOption" grow />
         </PanelBox>
 

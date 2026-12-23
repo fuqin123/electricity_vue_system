@@ -28,7 +28,7 @@ import {
   type TrendDim,
   type WorkshopData
 } from '@eep/shared';
-import { lineHeatmapOption, LINE_TREND, lineTrendOption, todayChartOption } from '@/charts';
+import { lineHeatmapOption, LINE_TREND, lineTrendOption, unitByHourChartOption } from '@/charts';
 import { useEnergyStore } from '@/stores/energy';
 import type { KpiCard } from '@/utils/types';
 import TopBar from '@/components/TopBar.vue';
@@ -84,12 +84,18 @@ const trendLegend = computed(() => {
   };
 });
 
-/** 面板右上角：实际单耗 / 标准单耗（kWh/箱） */
+/**
+ * 面板右上角：实际单耗 / 标准单耗（kWh/箱）。
+ * ⚠ v1.14.0 口径修正：标准值现场按 **kWh/标箱** 配置（0.145 / 0.153…），
+ *   界面必须**原值**显示；此前按「千瓶」口径 ÷1000，0.15 被显示成 0.000
+ *   （现场报「实际 0.152 · 标准 0.000」的根因）。实际值（接口 unitKwh 为
+ *   kWh/千标箱）仍要 ÷1000 才是 kWh/箱 —— 两者只有实际值需要换算。
+ */
 const unitNote = computed(() => {
   const l = line.value;
   if (!l) return '--';
   const actual = l.today.unitKwh === null ? '--' : (l.today.unitKwh / 1000).toFixed(3);
-  const std = l.standardUnitKwh === null ? '--' : (l.standardUnitKwh / 1000).toFixed(3);
+  const std = l.standardUnitKwh === null ? '--' : l.standardUnitKwh.toFixed(3);
   return `实际单耗 ${actual} · 标准单耗 ${std} kWh/箱`;
 });
 
@@ -148,8 +154,9 @@ const kpiCards = computed<KpiCard[]>(() => {
   const mk = big(l.month.kwh, 'kWh');
   const dk = big(l.today.kwh, 'kWh');
   const hk = big(h?.kwh ?? 0, 'kWh');
+  // v1.14.0：标准按 kWh/标箱 原值比较 —— 实际值（kWh/千标箱）先 ÷1000 再比
   const target = l.standardUnitKwh;
-  const overTarget = target !== null && l.today.unitKwh !== null && l.today.unitKwh > target;
+  const overTarget = target !== null && l.today.unitKwh !== null && l.today.unitKwh / 1000 > target;
   /** 产量未接入时，达成率没有意义 —— 显示 `--`，不要显示 0% */
   const rateText = prodOn ? `${l.today.rate.toFixed(3)}%` : '--';
 
@@ -310,8 +317,11 @@ const lineAlerts = computed<AlertItem[]>(() => {
 /* ── 图表 option ──────────────────────────────────────── */
 const trendOption = computed(() => (line.value ? lineTrendOption(line.value, dim.value) : null));
 const heatmapOption = computed(() => (line.value ? lineHeatmapOption(line.value) : null));
+/** v1.14.0：右上角改分时单耗 —— 标准虚线用本线标准（kWh/标箱 原值） */
 const todayOption = computed(() =>
-  line.value && ws.value ? todayChartOption(line.value.hours, ws.value.ongoingHour ?? -1) : null
+  line.value && ws.value
+    ? unitByHourChartOption(line.value.hours, ws.value.ongoingHour ?? -1, line.value.standardUnitKwh)
+    : null
 );
 
 const tableNote = computed(() => {
@@ -429,7 +439,8 @@ function switchLine(id: string) {
 
       <!-- ══════ 右列 ══════ -->
       <div class="col">
-        <PanelBox title="本生产日分时产量与电耗" height="var(--r1)" body-class="panel__body--col">
+        <!-- v1.14.0：现场要求改为分时实际单耗 + 标准单耗虚线（原为分时产量与电耗） -->
+        <PanelBox title="本生产日分时单耗（实际 / 标准）" height="var(--r1)" body-class="panel__body--col">
           <ChartBox :option="todayOption" grow />
         </PanelBox>
 

@@ -56,7 +56,14 @@ function catAxis(data: (string | number)[], opts: { gap?: boolean; interval?: nu
 
 function valAxis(
   name = '',
-  opts: { min?: number; max?: number; fmt?: (v: number) => string; position?: 'left' | 'right' } = {}
+  // v1.14.0：max 支持函数式（ECharts 原生能力）—— 标准虚线的轴 max 要按
+  // 「数据 max 与标准 × 1.15 取大」动态抬升，固定 number 表达不了。
+  opts: {
+    min?: number;
+    max?: number | ((v: { max: number }) => number);
+    fmt?: (v: number) => string;
+    position?: 'left' | 'right';
+  } = {}
 ) {
   return {
     type: 'value' as const,
@@ -341,23 +348,30 @@ export function overviewLinesCompareOption(ws: WorkshopData): echarts.EChartsOpt
 }
 
 /* ══════════════════════════════════════════════════════════
-   本生产日分时产量与电耗（已产出实心 / 未到时段留空）
+   本生产日分时单耗（实际折线 + 标准虚线）
    ══════════════════════════════════════════════════════════ */
 /**
- * v1.8.7：不再画「未到时段的小时计划产量」。
- * 计划柱按额定产能 × 88% × 时段系数算，通常远高于刚投产时的实际产量，
- * 会把产量纵轴顶得很高、实际柱子被压成低矮的一条（现场反馈「纵轴太大、
- * 实际产量看着很低」）。未到时段留空，纵轴只按实绩自适应。
+ * v1.14.0：现场要求把右上角从「分时产量与电耗」换成「实际单耗 + 标准单耗」。
+ *   · 实际 = 逐小时单位电耗（接口 unitKwh 为 kWh/千标箱，÷1000 换成 kWh/箱）；
+ *   · 标准 = 橙色虚线（markLine，与后台计量页同款表达）：总览传车间标准
+ *     （targetUnitKwh）、单线传该线标准（standardUnitKwh），单位均为 kWh/标箱
+ *     原值，**不要**再 ÷1000（v1.14.0 口径修正，现场按标箱配置）；
+ *   · 产量缺失 / 为 0 / 未来时段的小时单耗为 null —— 留空断线，绝不补 0；
+ *   · 带标准线时轴 max 抬到盖过标准值（留 15% 余量）—— 否则实际值远低于
+ *     标准时 markLine 画在网格外，看起来就是「没有虚线」（v1.13.3 同款坑）。
  */
-export function todayChartOption(hours: HourPoint[], currentHour: number): echarts.EChartsOption {
+export function unitByHourChartOption(
+  hours: HourPoint[],
+  currentHour: number,
+  standard: number | null
+): echarts.EChartsOption {
   const cats = hours.map((x) => pad2(x.clock));
-  const out = hours.map((x) => {
-    // 产量未接入（null）或未到时段：柱子留空，不画成 0 高度的实心柱
-    if (x.future || x.output === null) return { value: null };
-    return { value: x.output };
+  const unit = hours.map((x) => {
+    if (x.future || x.unitKwh === null || x.unitKwh === undefined) return null;
+    return +(x.unitKwh / 1000).toFixed(3);
   });
-  // 小时粒度电量直接用 kWh（v1.8.7：不再折成千kWh）
-  const kwh = hours.map((x) => (x.kwh === null ? null : x.kwh));
+  const hasStd = standard !== null && standard > 0;
+  const stdText = hasStd ? (standard as number).toFixed(3) : '';
 
   return {
     animationDuration: 600,
@@ -385,42 +399,57 @@ export function todayChartOption(hours: HourPoint[], currentHour: number): echar
           '<br>';
         arr.forEach((p) => {
           if (p.value === null || p.value === undefined) return;
-          const u = p.seriesName.includes('产量') ? '箱' : 'kWh';
-          head += `${p.marker}${p.seriesName}：<b style="font-family:monospace">${p.value}</b> ${u}<br>`;
+          head += `${p.marker}${p.seriesName}：<b style="font-family:monospace">${p.value}</b> kWh/箱<br>`;
         });
+        if (!hasStd) {
+          head += `<span style="color:#5f6ba8">标准单耗未标定</span>`;
+        }
         return head;
       }
     },
     grid: gridBox({ top: 26, left: 2, right: 4, bottom: 2 }),
     xAxis: catAxis(cats, { interval: 1 }),
-    yAxis: [valAxis('', { min: 0 }), { ...valAxis('', { min: 0 }), splitLine: { show: false } }],
+    yAxis: [
+      valAxis('kWh/箱', {
+        min: 0,
+        ...(hasStd ? { max: (v: { max: number }) => Math.max(v.max, (standard as number) * 1.15) } : {})
+      })
+    ],
     series: [
       {
-        name: '产量',
-        type: 'bar',
-        data: out,
-        yAxisIndex: 0,
-        barMaxWidth: 11,
-        itemStyle: {
-          borderRadius: [3, 3, 0, 0],
-          color: grad(0, 1, 0, 0, [
-            [0, hexA(P.primary, 0.35)],
-            [1, P.cyan]
-          ])
-        }
-      },
-      {
-        name: '电耗',
+        name: '实际单耗',
         type: 'line',
-        data: kwh,
-        yAxisIndex: 1,
+        data: unit,
         smooth: true,
         symbol: 'circle',
         symbolSize: 4,
         showSymbol: false,
-        lineStyle: { width: 1.8, color: P.amber, shadowColor: hexA(P.amber, 0.5), shadowBlur: 6 },
-        itemStyle: { color: P.amber },
-        connectNulls: false
+        lineStyle: { width: 2, color: P.cyan, shadowColor: hexA(P.cyan, 0.5), shadowBlur: 6 },
+        itemStyle: { color: P.cyan },
+        connectNulls: false,
+        areaStyle: {
+          color: grad(0, 0, 0, 1, [
+            [0, hexA(P.cyan, 0.22)],
+            [1, hexA(P.cyan, 0)]
+          ])
+        },
+        ...(hasStd
+          ? {
+              markLine: {
+                silent: true,
+                symbol: 'none',
+                lineStyle: { type: 'dashed' as const, width: 1.6, color: P.amber },
+                label: {
+                  formatter: `标准 ${stdText}`,
+                  position: 'insideEndTop' as const,
+                  color: P.amber,
+                  fontSize: 10,
+                  fontFamily: FONT_CN
+                },
+                data: [{ yAxis: standard }]
+              }
+            }
+          : {})
       }
     ]
   };

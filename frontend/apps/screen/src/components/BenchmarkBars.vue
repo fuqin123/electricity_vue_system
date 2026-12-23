@@ -41,9 +41,26 @@ const rows = computed<BenchRow[]>(() => {
   ];
 });
 
+/**
+ * v1.14.0 口径修正：实际值（接口 unitKwh，kWh/千标箱）÷1000 换成 kWh/箱；
+ * 标准值现场按 kWh/标箱 配置，**原值**使用，不再 ÷1000 —— 此前标准值被
+ * ÷1000 显示成 0.000，达成度条与数值全部失真（现场反馈同「标准单耗 0.000」）。
+ */
+function actualPerCase(v: number | null): number | null {
+  return v === null ? null : v / 1000;
+}
+
 function width(v: number | null) {
   const t = target.value;
-  return t !== null && v && v > 0 ? Math.min((t / v) * 100, 100).toFixed(3) : '0.000';
+  const a = actualPerCase(v);
+  return t !== null && a && a > 0 ? Math.min((t / a) * 100, 100).toFixed(3) : '0.000';
+}
+
+/** 数值列显示：实际行换算 kWh/箱，标准行（is-target）原值已是 kWh/箱 */
+function display(r: BenchRow): string {
+  const v = r.value;
+  if (v === null) return '--';
+  return r.cls === 'is-target' ? v.toFixed(3) : actualPerCase(v)!.toFixed(3);
 }
 
 function color(r: BenchRow) {
@@ -59,7 +76,7 @@ function color(r: BenchRow) {
     <div v-for="r in rows" :key="r.key" class="bench__row" :class="r.cls">
       <span>{{ r.key }}</span>
       <div class="bench__bar"><i :style="{ width: width(r.value) + '%' }" /></div>
-      <b :style="{ color: color(r) }">{{ r.value === null ? '--' : (r.value / 1000).toFixed(3) }}</b>
+      <b :style="{ color: color(r) }">{{ display(r) }}</b>
     </div>
   </div>
 </template>
