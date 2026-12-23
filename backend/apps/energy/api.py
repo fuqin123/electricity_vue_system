@@ -47,6 +47,7 @@ from __future__ import annotations
 import csv
 import json
 import logging
+import re
 from io import StringIO
 from datetime import date as date_cls
 from datetime import datetime, time, timedelta
@@ -1233,22 +1234,54 @@ def usage_range(request: HttpRequest) -> JsonResponse:
     energy_code = {"elec": EnergyType.ELECTRIC, "water": EnergyType.WATER, "steam": EnergyType.STEAM}.get(
         (q("kind") or "").lower()
     )
+    # 是否带了任何「具体到类型 / 设备 / 单表」的选择参数 ——
+    # 只选了绑定车间（workshop=BWS-x，三级下拉第一级）时才会尝试 bw:<id> 行
+    focused_binding_param = bool(
+        binding_id
+        or binding_type_id
+        or q("meter", "meterCode", "meter_code")
+        or q("device", "deviceName")
+        or q("node", "nodeCode", "node_code")
+        or q("usage_type", "usageType", "usage")
+    )
     if unit_consumption and energy_code:
         if energy_code == EnergyType.ELECTRIC:
-            # 电：纯辅机口径 → 分项标准（v1.14.0，优先于选线判定）；选到具体
-            # 产线 → 该线标准；车间 / 多线聚合等其他口径 → 车间标准配置。
-            # ⚠ 不能拿「production.line 是否有值」当「用户选了线」：水 / 汽的焦点
-            #   通道在单产线车间里也会推出唯一的线（生产实测 2026-12-22）——
-            #   所以水的判定必须按能源类型分开，不能共用这个字段。
-            # ⚠ 纯辅机口径必须**先于**选线判定：`_production_lines_for` 在
-            #   「车间只有一条产线」时会把 production.line 置成那条线
-            #   （测试环境即如此，单线车间现场同样会踩），而辅机选择从来不属于
-            #   任何一条产线，它的标准只能按分项来。
+            # 电：标准虚线按查询口径逐级匹配（v1.14.0）——
+            #   ① 精确口径行：binding=X → `bd:X` → 其类型 `bt:<type>`；
+            #      bindingType=X → `bt:X`；只选绑定车间 → `bw:<id>`；
+            #   ② 计量语义归类（放宽版）：纯辅机集合 → 预设分项行
+            #      （ice_water / air / aux_all）；瓶胚 / 调配无预设 → 如实 null；
+            #   ③ 选到具体产线 → 该线标准；
+            #   ④ 其余（车间合计 / 多线聚合）→ 车间标准。
+            # ⚠ 纯辅机 / 精确口径判定**先于**选线判定：`_production_lines_for`
+            #   在「车间只有一条产线」时会把 production.line 置成那条线，
+            #   而辅机 / 设备选择从来不属于任何一条产线。
             aux_category, aux_only = _aux_standard_category_for(data.get("focusMeters") or [])
             scope_line = (data.get("production") or {}).get("line")
-            if aux_only:
-                # 冰水 / 高低压 / 辅机整体 → 分项标准；
-                # 瓶胚 / 调配没有标准 → 如实 null，不拿车间标准顶
+            ws_param = q("workshop") or ""
+            chain: list[str] = []
+            if binding_id:
+                chain.append(f"bd:{binding_id}")
+                dev = MeterBindingDevice.objects.filter(id=binding_id).first()
+                if dev is not None:
+                    chain.append(f"bt:{dev.type_id}")
+            elif binding_type_id:
+                chain.append(f"bt:{binding_type_id}")
+            elif not focused_binding_param and ws_param.upper().startswith("BWS-"):
+                chain.append(f"bw:{ws_param.upper()[4:]}")
+
+            std_val: float | None = None
+            for scope in chain:
+                hit = STD.category_standard(scope, EnergyType.ELECTRIC)
+                if hit is not None:
+                    std_val = hit
+                    break
+
+            if std_val is not None:
+                unit_consumption["standard"] = std_val
+            elif aux_only:
+                # 冰水 / 高低压 / 辅机整体 → 预设分项标准；
+                # 瓶胚 / 调配无预设行 → 如实 null（配置了对应 bt/bd 行则在①命中）
                 std_val = STD.category_standard(aux_category, EnergyType.ELECTRIC) if aux_category else None
                 unit_consumption["standard"] = float(std_val) if std_val is not None else None
             elif scope_line:
@@ -1905,24 +1938,54 @@ def admin_standard_units(request: HttpRequest) -> JsonResponse:
 
 
 #: v1.14.0：辅机分项标准口径（现场只用 ELECTRIC；瓶胚产量未接入，
-#: 只计用电量不算单耗 —— 不提供瓶胚的标准配置）。
+#: 只计用电量不算单耗 —— 不提供瓶胚的预设标准；需要时可在「其他口径」里
+#: 对绑定类型「瓶胚用电」自行添加）。
 _AUX_STANDARD_CATEGORIES = (
     (WorkshopStandard.CATEGORY_ICE_WATER, "辅机-冰水"),
     (WorkshopStandard.CATEGORY_AIR, "辅机-高低压"),
     (WorkshopStandard.CATEGORY_AUX_ALL, "辅机整体(冰水+高低压)"),
 )
 
+#: v1.14.0：合法口径键 —— 预设口径 + 计量绑定树对象（bw/bt/bd:<id>）
+_SCOPE_RE = re.compile(r"^(workshop|ice_water|air|aux_all|bw:\d+|bt:\d+|bd:\d+)$")
+
+
+def _scope_label(scope: str) -> str:
+    """口径键 → 显示名（绑定树对象实时解析；已删除的节点如实标注）。"""
+    if scope == WorkshopStandard.CATEGORY_WORKSHOP:
+        return "车间整体"
+    for cat, label in _AUX_STANDARD_CATEGORIES:
+        if cat == scope:
+            return label
+    m = re.match(r"^(bw|bt|bd):(\d+)$", scope)
+    if not m:
+        return scope
+    kind, obj_id = m.group(1), int(m.group(2))
+    if kind == "bw":
+        row = MeterBindingWorkshop.objects.filter(id=obj_id).first()
+        return f"{row.name}（车间）" if row else f"车间#{obj_id}（已删除）"
+    if kind == "bt":
+        row = MeterBindingType.objects.select_related("workshop").filter(id=obj_id).first()
+        return f"{row.name}（类型）" if row else f"类型#{obj_id}（已删除）"
+    row = MeterBindingDevice.objects.select_related("type").filter(id=obj_id).first()
+    return f"{row.type.name}·{row.name}（设备）" if row else f"设备#{obj_id}（已删除）"
+
 
 def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
-    """车间 / 辅机标准单耗（v1.13.5 车间口径，v1.14.0 起带分项），可配置。
+    """标准单耗配置（v1.13.5 车间口径；v1.14.0 分项 + 计量绑定树任意口径）。
 
-    GET    items = 车间整体（电 / 水 / 汽三种能源）+ 辅机分项（冰水 / 高低压 /
-           辅机整体，各一行电）。单位：电 kWh/标箱，水 / 汽 kg/标箱；null = 未标定。
-    PUT    `{values: {workshop: {ELECTRIC: "0.56", ...}, ice_water: {ELECTRIC: "0.03"}, ...}}`
-           —— 按口径分组的嵌套对象，空串 / null 表示未标定；值即生效，
-           大屏 / 计量页虚线与日报标准列随下一次查询刷新。
-    消费方：大屏与数据中心「车间目标」、计量页车间口径单耗图的标准虚线、
-    能源日报辅机分项的标准对比列。
+    GET    items = 全部口径行，元素
+           `{scope, energy, label, unit, value}`：
+           · scope = `workshop`（车间整体，电/水/汽）| `ice_water` / `air` / `aux_all`
+             （辅机分项预设，电）| `bw:<id>` / `bt:<id>` / `bd:<id>`
+             （计量绑定树的车间 / 类型 / 设备，电）；
+           · label 为显示名（绑定树对象实时解析，已删除节点如实标注）。
+           未配置的绑定口径不在 items 里 —— 由前端「添加」后随 PUT 落库。
+    PUT    `{values: {<scope>: {ELECTRIC: "0.5"}}, deletes: ["bd:9"]}`：
+           values 按口径分组（空串 / null = 未标定，行保留）；deletes 删除整行
+           （绑定口径行删除 = 恢复「未配置」）。值即生效。
+    消费方：大屏与数据中心「车间目标」、计量页单耗图标准虚线（按查询口径
+    匹配 bd/bt/bw 行，逐级回退到预设分项、车间标准）、能源日报辅机分项对比列。
     """
     energies = list(EnergyType.objects.order_by("sort", "id"))
     units = {"ELECTRIC": "kWh/标箱", "WATER": "kg/标箱", "STEAM": "kg/标箱"}
@@ -1936,30 +1999,46 @@ def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
             for r in WorkshopStandard.objects.select_related("energy_type")
         }
         items: list[dict] = []
-        # 车间整体：三种能源各一行（口径与 v1.13.5 一致）
+        # 预设行：车间整体（电 / 水 / 汽）+ 辅机分项（电），顺序与界面分组一致
         for et in energies:
             items.append(
                 {
-                    "category": WorkshopStandard.CATEGORY_WORKSHOP,
-                    "categoryLabel": "车间整体",
+                    "scope": WorkshopStandard.CATEGORY_WORKSHOP,
                     "energy": et.type_code,
+                    "label": "车间整体",
                     "name": et.type_name,
                     "unit": units.get(et.type_code, ""),
                     "value": _val(rows.get((et.id, WorkshopStandard.CATEGORY_WORKSHOP))),
                 }
             )
-        # 辅机分项：只配电（v1.14.0）
         elec = next((et for et in energies if et.type_code == EnergyType.ELECTRIC), None)
         if elec is not None:
             for cat, label in _AUX_STANDARD_CATEGORIES:
                 items.append(
                     {
-                        "category": cat,
-                        "categoryLabel": label,
+                        "scope": cat,
                         "energy": EnergyType.ELECTRIC,
+                        "label": label,
                         "name": elec.type_name,
                         "unit": units[EnergyType.ELECTRIC],
                         "value": _val(rows.get((elec.id, cat))),
+                    }
+                )
+        # 计量绑定树口径行（bw / bt / bd，电）：配置过才出现，label 实时解析
+        binding_scopes = sorted(
+            (r.category for r in rows.values() if re.match(r"^b[wdt]:\d+$", r.category)),
+            key=lambda s: (s.split(":")[0], int(s.split(":")[1])),
+        )
+        if elec is not None:
+            for scope in binding_scopes:
+                items.append(
+                    {
+                        "scope": scope,
+                        "energy": EnergyType.ELECTRIC,
+                        "label": _scope_label(scope),
+                        "name": elec.type_name,
+                        "unit": units[EnergyType.ELECTRIC],
+                        "value": _val(rows.get((elec.id, scope))),
                     }
                 )
         return items
@@ -1972,40 +2051,60 @@ def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
     body = _body(request)
     raw_values = body.get("values")
     if not isinstance(raw_values, dict):
-        return json_err("values 必须是对象（键为口径 category，值为 {能源: 数值}）")
+        return json_err("values 必须是对象（键为口径 scope，值为 {能源: 数值}）")
+    deletes = body.get("deletes")
+    if deletes is None:
+        deletes = []
+    if not isinstance(deletes, list):
+        return json_err("deletes 必须是口径数组")
     updated_by = str(body.get("updatedBy") or "admin")[:32]
     energy_map = {et.type_code: et for et in energies}
-    valid_categories = {WorkshopStandard.CATEGORY_WORKSHOP} | {
-        cat for cat, _label in _AUX_STANDARD_CATEGORIES
-    }
+
+    for scope in deletes:
+        if not _SCOPE_RE.match(str(scope)):
+            return json_err(f"未知的统计口径：{scope}")
+
     pending: list[tuple[EnergyType, str, float | None]] = []
-    for cat, per_energy in raw_values.items():
-        if cat not in valid_categories:
-            return json_err(f"未知的统计口径：{cat}")
+    for scope, per_energy in raw_values.items():
+        scope = str(scope)
+        if not _SCOPE_RE.match(scope):
+            return json_err(f"未知的统计口径：{scope}")
         if not isinstance(per_energy, dict):
-            return json_err(f"口径 {cat} 的值必须是 {{能源: 数值}} 对象")
+            return json_err(f"口径 {scope} 的值必须是 {{能源: 数值}} 对象")
+        # 绑定树口径：对象必须存在（防手滑造出永远匹配不上的幽灵行）
+        if re.match(r"^b[wdt]:\d+$", scope):
+            kind, obj_id = scope.split(":")
+            exists = {
+                "bw": MeterBindingWorkshop.objects.filter(id=int(obj_id)).exists(),
+                "bt": MeterBindingType.objects.filter(id=int(obj_id)).exists(),
+                "bd": MeterBindingDevice.objects.filter(id=int(obj_id)).exists(),
+            }[kind]
+            if not exists:
+                return json_err(f"口径 {scope} 对应的计量绑定对象不存在")
         for code, raw in per_energy.items():
             et = energy_map.get(str(code))
             if et is None:
                 return json_err(f"未知的能源类型：{code}")
-            if cat != WorkshopStandard.CATEGORY_WORKSHOP and code != EnergyType.ELECTRIC:
-                return json_err("辅机分项标准只支持电（ELECTRIC）")
+            if scope != WorkshopStandard.CATEGORY_WORKSHOP and code != EnergyType.ELECTRIC:
+                return json_err("非车间整体口径只支持电（ELECTRIC）")
             if raw in (None, "", "null"):
                 value = None
             else:
                 try:
                     value = Decimal(str(raw))
                 except (InvalidOperation, ValueError):
-                    return json_err(f"{cat} / {et.type_name} 的标准单耗必须是数字或留空")
+                    return json_err(f"{scope} / {et.type_name} 的标准单耗必须是数字或留空")
                 if value < 0:
-                    return json_err(f"{cat} / {et.type_name} 的标准单耗不能为负数")
+                    return json_err(f"{scope} / {et.type_name} 的标准单耗不能为负数")
                 value = float(value)
-            pending.append((et, cat, value))
+            pending.append((et, scope, value))
     with transaction.atomic():
-        for et, cat, value in pending:
+        for scope in deletes:
+            WorkshopStandard.objects.filter(category=str(scope)).delete()
+        for et, scope, value in pending:
             WorkshopStandard.objects.update_or_create(
                 energy_type=et,
-                category=cat,
+                category=scope,
                 defaults={"value": value, "updated_by": updated_by},
             )
     return json_ok({"saved": len(pending), "items": _items()})

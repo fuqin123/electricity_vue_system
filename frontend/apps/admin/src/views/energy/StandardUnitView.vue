@@ -12,6 +12,7 @@ import { computed, onMounted, reactive, ref } from 'vue';
 import { ElMessage, ElMessageBox } from 'element-plus';
 import {
   adminApi,
+  energyApi,
   type StandardUnitLineOption,
   type StandardUnitOptions,
   type StandardUnitRow,
@@ -26,9 +27,11 @@ const saving = ref(false);
 
 const filters = reactive({ workshop: '', line: '', capacity: '' });
 
-/* ── 车间 / 辅机标准单耗（v1.13.5 车间口径；v1.14.0 增辅机分项）──
- * workshop = 车间整体（电/水/汽）；ice_water / air / aux_all = 辅机分项（只配电，
- * 日报辅机分项的标准对比列读这里）。瓶胚只计电量、不配标准（产量未接入）。 */
+/* ── 标准单耗配置（v1.13.5 车间口径；v1.14.0 分项 + 计量绑定树任意口径）──
+ * 三组：① workshop 车间整体（电/水/汽）；② ice_water / air / aux_all 辅机分项
+ * 预设（电，日报辅机分项对比列读这里）；③ 其他口径（电）：从「计量绑定树」选
+ * 车间 / 类型 / 设备添加（如给调配用电配标准），电计量页虚线按所选口径
+ * 自动匹配（设备行 > 类型行 > 预设分项 > 车间整体）。瓶胚只计电量，预设无行。 */
 const wsItems = ref<WorkshopStandardItem[]>([]);
 const wsValues = reactive<Record<string, Record<string, string>>>({});
 const wsSaving = ref(false);
@@ -38,32 +41,107 @@ const wsGroups = computed(() => [
     key: 'workshop',
     title: '车间整体',
     hint: '大屏「车间目标」与计量页车间口径的标准虚线读这里',
-    items: wsItems.value.filter((it) => it.category === 'workshop')
+    items: wsItems.value.filter((it) => it.scope === 'workshop')
   },
   {
     key: 'aux',
     title: '辅机分项（只配电）',
     hint: '能源日报辅机分项的标准对比列读这里；瓶胚只计电量，不配标准',
-    items: wsItems.value.filter((it) => it.category !== 'workshop')
+    items: wsItems.value.filter((it) => ['ice_water', 'air', 'aux_all'].includes(it.scope))
   }
 ]);
 
+const BINDING_SCOPE_RE = /^b[wdt]:\d+$/;
+
+/** 其他口径行（计量绑定树的车间 / 类型 / 设备，电） */
+interface BindingRow {
+  scope: string;
+  label: string;
+  value: string;
+  /** true = 本次新添加、还没保存过 —— 删除时不用发 deletes */
+  isNew: boolean;
+}
+const bindingRows = ref<BindingRow[]>([]);
+/** 本轮保存要整行删除的口径 */
+const pendingDeletes = ref<string[]>([]);
+/** 「添加」的级联选择值（任意层可选中） */
+const newScope = ref<string[]>([]);
+const newScopeValue = ref('');
+
+/** 级联选项：绑定树车间(BWS-x) → 类型 → 设备，任意层可选 */
+const scopeOptions = ref<{ value: string; label: string; children?: { value: string; label: string; children?: { value: string; label: string }[] }[] }[]>([]);
+
 function fillWsValues(items: WorkshopStandardItem[]) {
   wsItems.value = items;
+  wsValuesClear();
   for (const it of items) {
-    wsValues[it.category] = wsValues[it.category] ?? {};
-    wsValues[it.category][it.energy] = it.value === null ? '' : String(it.value);
+    wsValues[it.scope] = wsValues[it.scope] ?? {};
+    wsValues[it.scope][it.energy] = it.value === null ? '' : String(it.value);
   }
+  bindingRows.value = items
+    .filter((it) => BINDING_SCOPE_RE.test(it.scope))
+    .map((it) => ({ scope: it.scope, label: it.label, value: it.value === null ? '' : String(it.value), isNew: false }));
+  pendingDeletes.value = [];
+  newScope.value = [];
+  newScopeValue.value = '';
+}
+
+function wsValuesClear() {
+  for (const k of Object.keys(wsValues)) delete wsValues[k];
 }
 
 /** el-input 的 v-model 不能写可选链（编译后不是合法赋值目标），给一对显式读写 */
-function wsValue(category: string, energy: string): string {
-  return wsValues[category]?.[energy] ?? '';
+function wsValue(scope: string, energy: string): string {
+  return wsValues[scope]?.[energy] ?? '';
 }
 
-function setWsValue(category: string, energy: string, v: string) {
-  wsValues[category] = wsValues[category] ?? {};
-  wsValues[category][energy] = v;
+function setWsValue(scope: string, energy: string, v: string) {
+  wsValues[scope] = wsValues[scope] ?? {};
+  wsValues[scope][energy] = v;
+}
+
+function wsBindingValue(row: BindingRow): string {
+  return row.value;
+}
+
+function setWsBindingValue(row: BindingRow, v: string) {
+  row.value = v;
+}
+
+function removeBindingRow(row: BindingRow) {
+  bindingRows.value = bindingRows.value.filter((r) => r.scope !== row.scope);
+  if (!row.isNew) pendingDeletes.value.push(row.scope);
+}
+
+/** 从级联选项里找口径的显示名 */
+function scopeLabel(scope: string): string {
+  const walk = (nodes: { value: string; label: string; children?: unknown[] }[]): string | null => {
+    for (const n of nodes) {
+      if (n.value === scope) return n.label;
+      if (n.children) {
+        const hit = walk(n.children as { value: string; label: string; children?: unknown[] }[]);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(scopeOptions.value) ?? scope;
+}
+
+function addBindingRow() {
+  const parts = newScope.value ?? [];
+  const scope = String(parts[parts.length - 1] ?? '');
+  if (!BINDING_SCOPE_RE.test(scope)) {
+    ElMessage.warning('请先选择车间 / 类型 / 设备');
+    return;
+  }
+  if (bindingRows.value.some((r) => r.scope === scope)) {
+    ElMessage.warning('该口径已有标准行');
+    return;
+  }
+  bindingRows.value.push({ scope, label: scopeLabel(scope), value: newScopeValue.value.trim(), isNew: true });
+  newScope.value = [];
+  newScopeValue.value = '';
 }
 
 function loadWorkshopStandards() {
@@ -76,22 +154,33 @@ function loadWorkshopStandards() {
 async function saveWorkshop() {
   const values: Record<string, Record<string, string | null>> = {};
   for (const it of wsItems.value) {
-    const raw = (wsValues[it.category]?.[it.energy] ?? '').trim();
-    values[it.category] = values[it.category] ?? {};
+    const raw = (wsValues[it.scope]?.[it.energy] ?? '').trim();
+    values[it.scope] = values[it.scope] ?? {};
     if (raw === '') {
-      values[it.category][it.energy] = null;
+      values[it.scope][it.energy] = null;
       continue;
     }
     const num = Number(raw);
     if (!Number.isFinite(num) || num < 0) {
-      ElMessage.warning(`${it.categoryLabel}${it.name}标准单耗必须是非负数字或留空`);
+      ElMessage.warning(`「${it.label}」标准单耗必须是非负数字或留空`);
       return;
     }
-    values[it.category][it.energy] = raw;
+    values[it.scope][it.energy] = raw;
+  }
+  for (const row of bindingRows.value) {
+    const raw = row.value.trim();
+    if (raw !== '') {
+      const num = Number(raw);
+      if (!Number.isFinite(num) || num < 0) {
+        ElMessage.warning(`「${row.label}」标准单耗必须是非负数字或留空`);
+        return;
+      }
+    }
+    values[row.scope] = { ELECTRIC: raw === '' ? null : raw };
   }
   wsSaving.value = true;
   try {
-    const data = await adminApi.saveWorkshopStandardUnits(values);
+    const data = await adminApi.saveWorkshopStandardUnits(values, pendingDeletes.value);
     fillWsValues(data.items);
     ElMessage.success('标准单耗已保存，图表 / 目标线 / 日报标准列即时生效');
   } catch (e) {
@@ -99,6 +188,33 @@ async function saveWorkshop() {
   } finally {
     wsSaving.value = false;
   }
+}
+
+function loadScopeTree() {
+  energyApi
+    .getMeterCategories({ kind: 'elec' })
+    .then((res) => {
+      scopeOptions.value = res.tree
+        .filter((w) => w.bindingDriven)
+        .map((w) => ({
+          value: w.workshopCode.replace(/^BWS-/, 'bw:'),
+          label: w.workshop,
+          children: w.types
+            .filter((t) => t.id != null && (t.bindings?.length ?? 0) > 0)
+            .map((t) => ({
+              value: `bt:${t.id}`,
+              label: t.usageType,
+              children: (t.bindings ?? []).map((b) => ({
+                value: `bd:${b.id}`,
+                label: b.deviceName || b.name
+              }))
+            }))
+        }))
+        .filter((w) => (w.children?.length ?? 0) > 0);
+    })
+    .catch(() => {
+      scopeOptions.value = []; // 树取不到只是不能添加行，不影响既有配置的展示与保存
+    });
 }
 
 const lineOptions = computed(() =>
@@ -245,6 +361,7 @@ async function remove(row: StandardUnitRow) {
 onMounted(() => {
   load();
   loadWorkshopStandards();
+  loadScopeTree();
 });
 </script>
 
@@ -278,16 +395,68 @@ onMounted(() => {
           <span class="ws-hint">{{ g.hint }}</span>
         </div>
         <div class="ws-row">
-          <div v-for="it in g.items" :key="`${it.category}-${it.energy}`" class="ws-item">
-            <span class="ws-label">{{ it.categoryLabel }}标准单耗（{{ it.unit }}）</span>
+          <div v-for="it in g.items" :key="`${it.scope}-${it.energy}`" class="ws-item">
+            <span class="ws-label">{{ it.label }}标准单耗（{{ it.unit }}）</span>
             <el-input
-              :model-value="wsValue(it.category, it.energy)"
+              :model-value="wsValue(it.scope, it.energy)"
               :placeholder="it.value === null ? '未标定' : String(it.value)"
               clearable
               style="width: 160px"
-              @update:model-value="(v: string) => setWsValue(it.category, it.energy, v)"
+              @update:model-value="(v: string) => setWsValue(it.scope, it.energy, v)"
             />
           </div>
+        </div>
+      </div>
+
+      <div class="ws-group">
+        <div class="ws-group__title">
+          <span>其他口径（计量绑定树）</span>
+          <span class="ws-hint">按车间 / 类型 / 设备添加标准（如调配用电）；电计量页虚线按所选口径自动匹配：设备行 &gt; 类型行 &gt; 预设分项 &gt; 车间整体</span>
+        </div>
+        <el-table
+          v-if="bindingRows.length"
+          :data="bindingRows"
+          size="small"
+          border
+          class="ws-table"
+        >
+          <el-table-column prop="label" label="口径" min-width="240" />
+          <el-table-column label="标准单耗（kWh/标箱）" width="220" align="right">
+            <template #default="{ row }">
+              <el-input
+                :model-value="wsBindingValue(row)"
+                :placeholder="
+                  (wsItems.find((it) => it.scope === row.scope)?.value ?? null) === null
+                    ? '未标定'
+                    : String(wsItems.find((it) => it.scope === row.scope)?.value)
+                "
+                clearable
+                @update:model-value="(v: string) => setWsBindingValue(row, v)"
+              />
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="90" align="center">
+            <template #default="{ row }">
+              <el-button link type="danger" @click="removeBindingRow(row)">删除</el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+        <div class="ws-row">
+          <el-cascader
+            v-model="newScope"
+            :options="scopeOptions"
+            placeholder="选择车间 / 类型 / 设备（任意层级）"
+            style="width: 320px"
+            clearable
+          />
+          <el-input
+            v-model="newScopeValue"
+            placeholder="标准单耗，如 0.2"
+            style="width: 160px"
+          >
+            <template #append>kWh/标箱</template>
+          </el-input>
+          <el-button @click="addBindingRow">添加</el-button>
         </div>
       </div>
       <div class="ws-actions">
@@ -440,6 +609,7 @@ onMounted(() => {
 .ws-head { display: flex; align-items: baseline; gap: 12px; }
 .ws-hint { font-size: 12px; color: var(--el-text-color-secondary); }
 .ws-group { margin-bottom: 4px; }
+.ws-table { margin-bottom: 12px; }
 .ws-group__title {
   display: flex;
   align-items: baseline;

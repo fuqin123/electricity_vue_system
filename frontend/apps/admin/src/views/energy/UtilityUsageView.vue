@@ -105,7 +105,7 @@ const waterStandardLoaded = ref(false);
 async function loadWaterStandard() {
   try {
     const data = await adminApi.getWorkshopStandardUnits();
-    const hit = data.items.find((it) => it.category === 'workshop' && it.energy === 'WATER');
+    const hit = data.items.find((it) => it.scope === 'workshop' && it.energy === 'WATER');
     waterStandard.value = hit?.value ?? null;
   } catch {
     waterStandard.value = null; // 配置读不到时只是不画虚线，不影响单耗主图

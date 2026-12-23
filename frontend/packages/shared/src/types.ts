@@ -536,17 +536,18 @@ export interface StandardUnitRow {
 }
 
 /**
- * 车间 / 辅机标准单耗项（v1.13.5 车间口径，v1.14.0 起带分项）。
- * workshop = 车间整体（电/水/汽）；ice_water / air / aux_all = 辅机分项（只配电）。
- * 瓶胚没有标准行：瓶胚产量未接入，只计用电量、不算单耗。
+ * 标准单耗配置项（v1.14.0 起口径可扩展）。
+ * scope：workshop = 车间整体（电/水/汽）；ice_water / air / aux_all = 辅机分项
+ * 预设（电）；`bw:<id>` / `bt:<id>` / `bd:<id>` = 计量绑定树的车间 / 类型 /
+ * 设备（电，可添加，如给「调配用电」配标准）。瓶胚预设无行（只计电量），
+ * 需要时对绑定类型「瓶胚用电」自行添加。
  */
 export interface WorkshopStandardItem {
-  /** workshop / ice_water / air / aux_all */
-  category: string;
-  /** 口径的显示名（车间整体 / 辅机-冰水 / 辅机-高低压 / 辅机整体(冰水+高低压)） */
-  categoryLabel: string;
+  scope: string;
   /** ELECTRIC / WATER / STEAM */
   energy: string;
+  /** 口径显示名（绑定树对象实时解析，已删除节点如实标注） */
+  label: string;
   name: string;
   /** 电 kWh/标箱，水 / 汽 kg/标箱 */
   unit: string;

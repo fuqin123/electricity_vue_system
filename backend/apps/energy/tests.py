@@ -7417,6 +7417,18 @@ class WorkshopStandardTests(TestCase):
             std_of(meter=mi_line.code), 0.1,
             "产线节点的冰水机单表 → 按语义给冰水标准",
         )
+        # 配置了精确口径行后，bd / bt 行优先于预设分项（设备行 > 类型行 > 预设）
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), category=f"bd:{dev_ice.id}",
+            defaults={"value": Decimal("0.05")},
+        )
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), category=f"bt:{btype.id}",
+            defaults={"value": Decimal("0.25")},
+        )
+        self.assertEqual(std_of(binding=dev_ice.id), 0.05, "设备行 bd:<id> 优先于预设分项")
+        self.assertEqual(std_of(bindingType=btype.id), 0.25, "类型行 bt:<id> 优先于预设分项")
+        self.assertEqual(std_of(usage_type="辅机用电"), 0.3, "无绑定参数的旧口径仍走预设分项")
 
 
 class DailyEnergyReportTests(TestCase):
@@ -7691,17 +7703,19 @@ class AuxStandardConfigTests(TestCase):
         res = Client().get("/api/admin/standard-units/workshop")
         self.assertEqual(res.status_code, 200, res.content)
         items = res.json()["items"]
-        workshop = [i for i in items if i["category"] == "workshop"]
-        aux = [i for i in items if i["category"] != "workshop"]
+        workshop = [i for i in items if i["scope"] == "workshop"]
+        aux = [i for i in items if i["scope"] in ("ice_water", "air", "aux_all")]
+        binding = [i for i in items if i["scope"].startswith(("bw:", "bt:", "bd:"))]
         self.assertEqual(len(workshop), 3, "车间口径：电 / 水 / 汽三行")
         self.assertEqual({i["energy"] for i in workshop}, {"ELECTRIC", "WATER", "STEAM"})
         self.assertEqual(
-            [i["category"] for i in aux],
+            [i["scope"] for i in aux],
             ["ice_water", "air", "aux_all"],
-            "辅机分项：冰水 / 高低压 / 辅机整体，各一行电；无瓶胚",
+            "辅机分项：冰水 / 高低压 / 辅机整体，各一行电；无瓶胚预设",
         )
         self.assertTrue(all(i["energy"] == "ELECTRIC" for i in aux))
         self.assertTrue(all(i["unit"] == "kWh/标箱" for i in aux))
+        self.assertEqual(binding, [], "未配置绑定口径时 items 不含 bw/bt/bd 行")
 
     def test_put按口径分组保存(self):
         payload = {
@@ -7720,7 +7734,7 @@ class AuxStandardConfigTests(TestCase):
         self.assertEqual(res.status_code, 200, res.content)
         body = res.json()
         self.assertEqual(body["saved"], 4)
-        values = {(i["category"], i["energy"]): i["value"] for i in body["items"]}
+        values = {(i["scope"], i["energy"]): i["value"] for i in body["items"]}
         self.assertEqual(values[("workshop", "ELECTRIC")], 0.6)
         self.assertEqual(values[("ice_water", "ELECTRIC")], 0.1)
         self.assertEqual(values[("air", "ELECTRIC")], 0.15)
@@ -7746,3 +7760,65 @@ class AuxStandardConfigTests(TestCase):
             content_type="application/json",
         )
         self.assertEqual(res.status_code, 400, "辅机分项只支持电")
+
+    def test_绑定树口径可添加与删除(self):
+        """v1.14.0：标准可对计量绑定树的任意车间 / 类型 / 设备添加（如调配用电）。"""
+        from apps.energy.models import (
+            MeterBindingAssignment,
+            MeterBindingDevice,
+            MeterBindingType,
+            MeterBindingWorkshop,
+        )
+
+        ws = ProductionLine.default_workshop()
+        gw = EnergyGateway.objects.create(
+            code="GW-SC", name="口径网关", kind=EnergyGateway.KIND_MODBUS, host="127.0.0.1", port=9
+        )
+        line = ProductionLine.objects.create(
+            line_code="W971", line_name="口径线", node_type=ProductionLine.NODE_LINE, parent=ws
+        )
+        meter = EnergyMeter.objects.create(
+            code="E-SC-01", name="口径电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=line, gateway=gw, unit="kWh",
+        )
+        bws = MeterBindingWorkshop.objects.create(name="碳水绑定车间")
+        bt = MeterBindingType.objects.create(workshop=bws, energy_type=etype(EnergyType.ELECTRIC), name="调配用电")
+        bd = MeterBindingDevice.objects.create(type=bt, name="溶糖CIP")
+        MeterBindingAssignment.objects.create(device=bd, meter=meter)
+        c = Client()
+
+        # 添加设备行 + 类型行
+        payload = {"values": {"bd:%d" % bd.id: {"ELECTRIC": "0.08"}, "bt:%d" % bt.id: {"ELECTRIC": "0.12"}}}
+        res = c.put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps(payload),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        items = {i["scope"]: i for i in res.json()["items"]}
+        self.assertIn("bd:%d" % bd.id, items, "配置过的绑定口径出现在 items 里")
+        self.assertEqual(items["bd:%d" % bd.id]["value"], 0.08)
+        self.assertEqual(items["bt:%d" % bt.id]["label"], "调配用电（类型）")
+        self.assertIn("溶糖CIP", items["bd:%d" % bd.id]["label"], "设备行 label 带类型与设备名")
+        self.assertEqual(STD.category_standard("bd:%d" % bd.id), 0.08)
+
+        # 不存在的绑定对象 → 400（防幽灵行）
+        res = c.put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps({"values": {"bd:99999": {"ELECTRIC": "1"}}}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 400)
+
+        # deletes 删除整行
+        res = c.put(
+            "/api/admin/standard-units/workshop",
+            data=json.dumps({"values": {}, "deletes": ["bd:%d" % bd.id]}),
+            content_type="application/json",
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        items = {i["scope"] for i in res.json()["items"]}
+        self.assertNotIn("bd:%d" % bd.id, items, "删除后的口径行不再出现在 items 里")
+        self.assertIsNone(STD.category_standard("bd:%d" % bd.id))
+        # bt 行未删，仍在
+        self.assertIn("bt:%d" % bt.id, items)

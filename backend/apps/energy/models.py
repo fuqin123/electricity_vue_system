@@ -1097,16 +1097,17 @@ class WorkshopStandard(models.Model):
     #: 辅机整体 = 冰水 + 高低压（只用于电；不含瓶胚 / 调配）
     CATEGORY_AUX_ALL = "aux_all"
 
-    CATEGORY_CHOICES = [
-        (CATEGORY_WORKSHOP, "车间整体"),
-        (CATEGORY_ICE_WATER, "辅机-冰水"),
-        (CATEGORY_AIR, "辅机-高低压"),
-        (CATEGORY_AUX_ALL, "辅机整体(冰水+高低压)"),
-    ]
+    #: v1.14.0 起 `category` 泛化为**任意口径键**，除上述预设外还支持计量绑定树
+    #: 的选择对象（现场要求：调配等任何车间 / 类型 / 设备都可配标准）：
+    #:   · `bw:<id>`  绑定车间（MeterBindingWorkshop）
+    #:   · `bt:<id>`  绑定类型（MeterBindingType，如 辅机用电 / 调配用电）
+    #:   · `bd:<id>`  绑定设备（MeterBindingDevice，如 冰水机 / 高压_低压机）
+    #: 键格式由 API 层校验（`_valid_scope`），模型层不做正则约束。
 
     category = models.CharField(
-        "统计口径", max_length=20, choices=CATEGORY_CHOICES, default=CATEGORY_WORKSHOP,
-        help_text="workshop 车间整体；ice_water / air / aux_all 为辅机分项（现场只用 ELECTRIC）",
+        "统计口径", max_length=20, default=CATEGORY_WORKSHOP,
+        help_text="workshop 车间整体；ice_water / air / aux_all 辅机分项；"
+        "bw:<id> / bt:<id> / bd:<id> = 计量绑定树的车间 / 类型 / 设备",
     )
     energy_type = models.ForeignKey(
         EnergyType, on_delete=models.PROTECT, related_name="workshop_standards", verbose_name="能源类型"

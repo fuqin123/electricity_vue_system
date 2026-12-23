@@ -79,12 +79,13 @@ def workshop_standard(energy_code: str = EnergyType.ELECTRIC) -> float | None:
 
 
 def category_standard(category: str, energy_code: str = EnergyType.ELECTRIC) -> float | None:
-    """某个统计口径（车间 / 冰水 / 高低压 / 辅机整体）的标准单耗（kWh/标箱）。
+    """某个统计口径的标准单耗（kWh/标箱）。
 
-    v1.14.0：辅机分项标准（冰水 / 高低压 / 辅机整体=冰水+高低压）挂
-    `WorkshopStandard.category`，现场只用 ELECTRIC。未配置 / 0 如实返回 None，
-    绝不回退到车间标准 —— 分项标准与车间标准是两笔账，混用会把
-    「未标定」伪装成「已标定」。
+    v1.14.0：口径键除预设（workshop / ice_water / air / aux_all）外，还支持
+    计量绑定树的选择对象（`bw:<id>` / `bt:<id>` / `bd:<id>`，现场要求调配等
+    任何车间 / 类型 / 设备都可配标准）。未配置 / 0 如实返回 None，绝不回退
+    到车间标准 —— 分项标准与车间标准是两笔账，混用会把「未标定」伪装成
+    「已标定」。
     """
     if category == WorkshopStandard.CATEGORY_WORKSHOP:
         return workshop_standard(energy_code)

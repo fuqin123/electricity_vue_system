@@ -679,14 +679,18 @@ export const adminApi = {
   async getWorkshopStandardUnits(): Promise<{ items: WorkshopStandardItem[] }> {
     return request<{ items: WorkshopStandardItem[] }>('/api/admin/standard-units/workshop');
   },
-  /** values 按口径分组：{ workshop: {ELECTRIC: "0.56"}, ice_water: {ELECTRIC: "0.03"} } */
+  /**
+   * values 按口径分组：{ workshop: {ELECTRIC: "0.56"}, "bd:9": {ELECTRIC: "0.055"} }；
+   * deletes = 要整行删除的口径（如移除某个绑定设备的标准）。
+   */
   async saveWorkshopStandardUnits(
     values: Record<string, Record<string, string | number | null>>,
+    deletes: string[] = [],
     updatedBy = 'admin'
   ): Promise<{ saved: number; items: WorkshopStandardItem[] }> {
     return request<{ saved: number; items: WorkshopStandardItem[] }>(
       '/api/admin/standard-units/workshop',
-      { method: 'PUT', body: JSON.stringify({ values, updatedBy }) }
+      { method: 'PUT', body: JSON.stringify({ values, deletes, updatedBy }) }
     );
   },
   /**

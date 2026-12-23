@@ -412,6 +412,9 @@ export function unitByHourChartOption(
     yAxis: [
       valAxis('kWh/箱', {
         min: 0,
+        // v1.14.0：轴标签统一 3 位小数 —— max 抬升函数算出的分割值会带出
+        // 0.16674999999999998 这类浮点尾巴（现场反馈 2026-12-23）
+        fmt: (v: number) => v.toFixed(3),
         ...(hasStd ? { max: (v: { max: number }) => Math.max(v.max, (standard as number) * 1.15) } : {})
       })
     ],
