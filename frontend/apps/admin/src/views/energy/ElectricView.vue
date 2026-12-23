@@ -10,9 +10,9 @@
  * v1.5.2：筛选从「线别」改为 **车间 → 用能类型 → 设备** 三级联动 ——
  *   辅机 / 瓶胚 / 调配电表在接口表里没有「线别」，用旧维度根本选不出来。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed } from 'vue';
 import { useRouter } from 'vue-router';
-import { big, int, adminApi, type PageQuery, type PageResult } from '@eep/shared';
+import { big, int, type PageQuery, type PageResult } from '@eep/shared';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
 import ChartPanel from '@/components/ChartPanel.vue';
@@ -59,18 +59,17 @@ showOutput.value = true;
 showUnit.value = true;
 
 /**
- * v1.13.4：顶部「车间标准单耗」卡（现场确认：原「单位电耗告警线」卡展示的
- * 就是车间标准用量）——读「能源配置管理 → 标准单耗配置 · 车间标准单耗」，
- * 与单耗图的标准虚线同一份配置，改完即生效。
+ * v1.13.4：顶部「标准单耗」卡 —— 展示的就是单耗图标准虚线的值。
+ * v1.14.0 起该值按口径自动切换（接口 `unitConsumption.standard` 下发）：
+ *   · 选到具体产线（含产线单表）→ 该线标准；
+ *   · 纯辅机口径（辅机用电 / 冰水 / 高低压 / 空压冰水节点）→ 对应分项标准；
+ *   · 瓶胚 / 调配 → null（只计电量 / 没有标准，不画虚线）；
+ *   · 车间合计等其他口径 → 车间标准单耗。
+ * 配置入口：「能源配置管理 → 标准单耗配置」（车间整体 + 辅机分项两组），改完即生效。
  */
-const workshopStdKwh = ref<number | null>(null);
-onMounted(async () => {
-  try {
-    const data = await adminApi.getWorkshopStandardUnits();
-    workshopStdKwh.value = data.items.find((it) => it.energy === 'ELECTRIC')?.value ?? null;
-  } catch {
-    workshopStdKwh.value = null; // 取不到如实显示 --，不影响页面主数据
-  }
+const chartStdKwh = computed<number | null>(() => {
+  const v = data.value?.unitConsumption?.standard;
+  return v === null || v === undefined ? null : v;
 });
 const QUICK = usageQuickSpans();
 
@@ -294,11 +293,11 @@ function fetchHours(query: PageQuery): Promise<PageResult<UsageRow>> {
         foot="累计单耗 = 区间用电 ÷ 区间产量"
       />
       <StatCard
-        label="车间标准单耗（电）"
-        :value="workshopStdKwh === null ? '--' : workshopStdKwh.toFixed(3)"
+        label="当前口径标准单耗（电）"
+        :value="chartStdKwh === null ? '--' : chartStdKwh.toFixed(3)"
         unit="kWh/标箱"
         color="#d7312a"
-        :foot="'即单耗图的标准虚线；在「能源配置管理 → 标准单耗配置 · 车间标准单耗」维护，改完即生效'"
+        foot="即上方单耗图的标准虚线，随三级筛选口径切换：选线=线标准；辅机/冰水/高低压=分项标准；瓶胚/调配=--（只计电量/无标准）；其余=车间标准。在「能源配置管理 → 标准单耗配置」维护"
       />
     </div>
 

@@ -1222,6 +1222,10 @@ def usage_range(request: HttpRequest) -> JsonResponse:
         return json_err(str(exc))
     # v1.13.4/5：单耗图的标准线 —— 按当前口径下发参考值，前端画虚线（同纵轴）。
     #   · 选到具体产线 → 该线「当前产品容量」对应的电标准（standard_for_line）；
+    #   · v1.14.0：命中集合全部落在辅机节点 → 按分项下发：全冰水 → 冰水标准、
+    #     全高低压 → 高低压标准、冰水+高低压（= 选「辅机用电」或空压冰水节点）→
+    #     辅机整体标准；混入瓶胚 / 调配 → 如实 null（瓶胚只计电量、调配没有
+    #     标准，画车间 0.56 的虚线只会误导 —— 现场反馈 2026-12-23）；
     #   · 车间合计等其他口径 → 「车间标准单耗」配置（电 kWh/标箱、水/汽 kg/标箱，
     #     v1.13.5 起现场给定 0.56 / 9.86 / 0.22，配置页可改；电未配置时退回各线
     #     平均的旧行为，水 / 汽未配置如实 null）。
@@ -1231,12 +1235,23 @@ def usage_range(request: HttpRequest) -> JsonResponse:
     )
     if unit_consumption and energy_code:
         if energy_code == EnergyType.ELECTRIC:
-            # 电：选到具体产线 → 该线标准；车间等其他口径 → 车间标准配置。
+            # 电：纯辅机口径 → 分项标准（v1.14.0，优先于选线判定）；选到具体
+            # 产线 → 该线标准；车间 / 多线聚合等其他口径 → 车间标准配置。
             # ⚠ 不能拿「production.line 是否有值」当「用户选了线」：水 / 汽的焦点
             #   通道在单产线车间里也会推出唯一的线（生产实测 2026-12-22）——
             #   所以水的判定必须按能源类型分开，不能共用这个字段。
+            # ⚠ 纯辅机口径必须**先于**选线判定：`_production_lines_for` 在
+            #   「车间只有一条产线」时会把 production.line 置成那条线
+            #   （测试环境即如此，单线车间现场同样会踩），而辅机选择从来不属于
+            #   任何一条产线，它的标准只能按分项来。
+            aux_category, aux_only = _aux_standard_category_for(data.get("focusMeters") or [])
             scope_line = (data.get("production") or {}).get("line")
-            if scope_line:
+            if aux_only:
+                # 冰水 / 高低压 / 辅机整体 → 分项标准；
+                # 瓶胚 / 调配没有标准 → 如实 null，不拿车间标准顶
+                std_val = STD.category_standard(aux_category, EnergyType.ELECTRIC) if aux_category else None
+                unit_consumption["standard"] = float(std_val) if std_val is not None else None
+            elif scope_line:
                 line_row = ProductionLine.objects.filter(line_code=scope_line).first()
                 std_val = STD.standard_for_line(line_row, EnergyType.ELECTRIC) if line_row else None
                 unit_consumption["standard"] = float(std_val) if std_val is not None else None
@@ -1996,23 +2011,42 @@ def admin_workshop_standards(request: HttpRequest) -> JsonResponse:
     return json_ok({"saved": len(pending), "items": _items()})
 
 
-def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
-    """辅机电表按现场口径分组（v1.14.0，能源日报辅机分项用）。
+def _aux_meter_category(m: EnergyMeter) -> str | None:
+    """单块辅机电表的分项归类：preform / ice / air；调配（blend）返回 None。
 
     现场口径（2026-12-23）：
-      · preform  瓶胚（AUX-*PREFORM 节点）—— 只计用电量，不算单耗
-        （瓶胚产量未接入），但电量仍计入车间用电与辅机小计；
+      · preform  瓶胚（AUX-*PREFORM 节点）—— 只计用电量，不算单耗；
       · ice      冰水（空压冰水节点下 device_name 含「冰水」的电表）；
       · air      高低压（空压，device_name 含「高压 / 低压」的电表）；
-      · aux_all  辅机整体 = 冰水 + 高低压（= 空压冰水节点全部电表，不含瓶胚 / 调配）。
-    调配（AUX-*BLEND）不进任何分项：仍只体现在「辅机用电小计」与车间用电里。
-    未识别的辅机电表按「冰水」归类（现场冰水泵 / 主机 / 塔均如此命名），
-    保证 aux_all 恒等于空压冰水节点全部电量。
+      · None     调配（AUX-*BLEND）—— 不进任何分项。
 
     ⚠ 判定**节点优先、关键词其次**：组合表的 device_name 常带多个关键词
       （如 E-AUX-3-9「3号高压机+5/6号吹瓶冰水机+2台瓶胚低压机电表」，
       现场把它归类为「高压」）—— 若先按名称里的「瓶胚」匹配，会把空压冰水
       节点的组合表误归瓶胚组，瓶胚单耗（不该存在的数）凭空出现。
+    """
+    node = (m.line.line_code or "").upper() if m.line_id else ""
+    text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
+    if "PREFORM" in node:
+        return "preform"
+    if "BLEND" in node or "调配" in text:
+        return None
+    if "高压" in text or "低压" in text:
+        return "air"
+    # 未识别的辅机电表按「冰水」归类（现场冰水泵 / 主机 / 塔均如此命名），
+    # 保证辅机整体恒等于空压冰水节点全部电量。
+    return "ice"
+
+
+def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
+    """辅机电表按现场口径分组（v1.14.0，能源日报辅机分项用）。
+
+    现场口径（2026-12-23）：
+      · preform  瓶胚 —— 只计用电量，不算单耗（瓶胚产量未接入），
+        但电量仍计入车间用电与辅机小计；
+      · ice      冰水；air 高低压；aux_all = 冰水 + 高低压
+        （= 空压冰水节点全部电表，不含瓶胚 / 调配）。
+    调配不进任何分项：仍只体现在「辅机用电小计」与车间用电里。
     """
     groups: dict[str, list[EnergyMeter]] = {"preform": [], "ice": [], "air": []}
     qs = EnergyMeter.objects.filter(
@@ -2021,17 +2055,54 @@ def _aux_electric_groups() -> dict[str, list[EnergyMeter]]:
         line__node_type=ProductionLine.NODE_AUX,
     ).select_related("line")
     for m in qs:
-        node = (m.line.line_code or "").upper()
-        text = f"{m.device_name or ''}{m.name or ''}{m.usage_type or ''}"
-        if "PREFORM" in node:
-            groups["preform"].append(m)
-        elif "BLEND" in node or "调配" in text:
-            continue
-        elif "高压" in text or "低压" in text:
-            groups["air"].append(m)
-        else:
-            groups["ice"].append(m)
+        cat = _aux_meter_category(m)
+        if cat is not None:
+            groups[cat].append(m)
     return groups
+
+
+def _aux_standard_category_for(codes: list[str]) -> tuple[str | None, bool]:
+    """按本次查询命中的计量点编码判断该用哪个辅机标准口径。
+
+    返回 `(category, aux_only)`：
+      · category = WorkshopStandard.category（ice_water / air / aux_all）或 None；
+      · aux_only = 命中集合是否**全部**落在辅机节点（纯辅机口径）。
+
+    判定：
+      · 命中为空 / 有非电表 / 混有产线节点表（如选「生产线用电」多线聚合，
+        或单线口径）→ (None, False) —— 调用方回退既有口径（线标准 / 车间标准）；
+      · 全部冰水 → (ice_water, True)；全部高低压 → (air, True)；
+        冰水 + 高低压混合（= 选「辅机用电」或空压冰水节点）→ (aux_all, True)；
+      · 纯辅机但混入瓶胚 / 调配 → (None, True) —— 调用方下发 **null** 且不回退
+        车间标准：瓶胚只计电量、调配没有标准，画车间 0.56 的虚线只会误导
+        （现场反馈 2026-12-23）。
+    """
+    if not codes:
+        return None, False
+    meters = list(
+        EnergyMeter.objects.filter(code__in=codes).select_related("line", "energy_type")
+    )
+    if not meters or len(meters) != len(codes):
+        return None, False
+    cats: set[str] = set()
+    for m in meters:
+        if (
+            m.energy_type.type_code != EnergyType.ELECTRIC
+            or m.line is None
+            or m.line.node_type != ProductionLine.NODE_AUX
+        ):
+            return None, False
+        cat = _aux_meter_category(m)
+        if cat is None:
+            return None, True
+        cats.add(cat)
+    if cats == {"ice"}:
+        return WorkshopStandard.CATEGORY_ICE_WATER, True
+    if cats == {"air"}:
+        return WorkshopStandard.CATEGORY_AIR, True
+    if cats <= {"ice", "air"}:
+        return WorkshopStandard.CATEGORY_AUX_ALL, True
+    return None, True
 
 
 def _kwh_by_day(

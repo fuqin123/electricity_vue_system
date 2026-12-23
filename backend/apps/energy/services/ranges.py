@@ -1304,6 +1304,10 @@ def _range_payload(
         "unitConsumption": unit_consumption or {"values": [], "unit": ""},
         "bucketCount": len(labels),
         "meterCount": len(meters),
+        # v1.14.0：本次查询实际命中的计量点编码 —— 单耗标准虚线据此判断口径
+        # （命中集合全部落在辅机节点时，按冰水 / 高低压 / 辅机整体分项下发对应
+        # 标准而不是车间标准；见 api.energy_range 的 standard 决策）。
+        "focusMeters": [m.code for m in meters],
         # 生产日口径：日 / 月桶标签仍是开始日期，实际窗口是 06:00—次日 06:00
         "dayStartHour": B.DAY_START_HOUR,
         # 计量点覆盖度：界面据此解释「为什么合计是空的」

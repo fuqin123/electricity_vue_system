@@ -7263,6 +7263,83 @@ class WorkshopStandardTests(TestCase):
         )
         self.assertEqual(res.json()["unitConsumption"]["standard"], 0.52, "选线 → 线标准（500ml 配置 0.52）")
 
+    def test_range辅机口径按分项下发标准(self):
+        """v1.14.0：选辅机用电 / 冰水 / 高低压时，标准虚线用分项标准而非车间 0.56。
+
+        现场反馈：配置分项标准后，电计量页选「辅机用电 / 冰水 / 高低压」
+        曲线上的标准虚线仍是车间标准 0.560 —— range 接口此前只认
+        「选线 / 其他」两种口径。现按命中计量点归类：
+          · 全部冰水 → ice_water；全部高低压 → air；
+          · 冰水 + 高低压（= 选「辅机用电」或空压冰水节点）→ aux_all；
+          · 瓶胚 / 调配 → None（只计电量 / 没有标准，不拿车间标准顶）；
+          · 生产线用电（多线聚合）→ 车间标准（既有行为）。
+        """
+        WorkshopStandard.objects.update_or_create(
+            energy_type=etype(EnergyType.ELECTRIC), defaults={"value": Decimal("0.56")}
+        )
+        for cat, value in (
+            (WorkshopStandard.CATEGORY_ICE_WATER, "0.10"),
+            (WorkshopStandard.CATEGORY_AIR, "0.15"),
+            (WorkshopStandard.CATEGORY_AUX_ALL, "0.30"),
+        ):
+            WorkshopStandard.objects.update_or_create(
+                energy_type=etype(EnergyType.ELECTRIC), category=cat,
+                defaults={"value": Decimal(value)},
+            )
+        aux_node = ProductionLine.objects.create(
+            line_code="W-AUX-STD", line_name="辅机单元", node_type=ProductionLine.NODE_AUX, parent=self.ws
+        )
+        preform_node = ProductionLine.objects.create(
+            line_code="W-AUX-STD-PREFORM", line_name="瓶胚单元", node_type=ProductionLine.NODE_AUX, parent=self.ws
+        )
+        gw = self.gw
+        mi = EnergyMeter.objects.create(
+            code="E-WSICE", name="标准冰水电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=aux_node, gateway=gw, unit="kWh",
+            usage_type="辅机用电", device_name="冰水",
+        )
+        ma = EnergyMeter.objects.create(
+            code="E-WSAIR", name="标准高压电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=aux_node, gateway=gw, unit="kWh",
+            usage_type="辅机用电", device_name="高压",
+        )
+        mp = EnergyMeter.objects.create(
+            code="E-WSPF", name="标准瓶胚电表", energy_type=etype(EnergyType.ELECTRIC),
+            scope=EnergyMeter.SCOPE_LINE, line=preform_node, gateway=gw, unit="kWh",
+            usage_type="瓶胚用电", device_name="瓶胚机",
+        )
+        client = Client()
+        base = {"date": self.DAY.isoformat(), "granularity": "hour", "kind": "elec", "workshop": "WS-CARB"}
+
+        def std_of(**extra):
+            res = client.get("/api/energy/range", {**base, **extra})
+            self.assertEqual(res.status_code, 200, res.content)
+            return res.json()["unitConsumption"].get("standard")
+
+        self.assertEqual(std_of(usage_type="辅机用电"), 0.3, "辅机用电 = 冰水+高低压 → aux_all")
+        self.assertEqual(std_of(usage_type="辅机用电", device="冰水"), 0.1, "冰水设备组 → ice_water")
+        self.assertEqual(std_of(usage_type="辅机用电", device="高压"), 0.15, "高低压设备组 → air")
+        self.assertEqual(std_of(node="W-AUX-STD"), 0.3, "空压冰水节点 → aux_all")
+        self.assertEqual(std_of(meter=mi.code), 0.1, "单块冰水表 → ice_water")
+        self.assertIsNone(std_of(usage_type="瓶胚用电"), "瓶胚只计电量，不画标准虚线")
+        self.assertIsNone(std_of(meter=mp.code), "瓶胚单表同样不画")
+        # 多线聚合（生产线用电）：再造第二条线 + 两块「生产线用电」表 → 车间标准
+        line2 = ProductionLine.objects.create(
+            line_code="W902", line_name="标准二线", node_type=ProductionLine.NODE_LINE, parent=self.ws
+        )
+        for code, ln in (("E-WSD1", self.line), ("E-WSD2", line2)):
+            EnergyMeter.objects.create(
+                code=code, name=f"标准产线电表{code}", energy_type=etype(EnergyType.ELECTRIC),
+                scope=EnergyMeter.SCOPE_LINE, line=ln, gateway=self.gw, unit="kWh",
+                usage_type="生产线用电", device_name="生产线",
+            )
+        self.assertEqual(
+            std_of(usage_type="生产线用电"), 0.56,
+            "多线聚合（生产线用电）保持既有行为：车间标准",
+        )
+        # 产线单表 → 该线标准（与 scope=line 同口径；本线未配置 → None，不拿车间标准顶）
+        self.assertIsNone(std_of(meter=self.meter.code), "产线单表 → 线标准（未配置为 None）")
+
 
 class DailyEnergyReportTests(TestCase):
     """v1.13.5：能源日报 —— 各线每日用电/产量/电单耗 + 线别小计（含瓶胚）
