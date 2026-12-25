@@ -16,12 +16,11 @@
 import { computed, ref } from 'vue';
 import { ElMessage } from 'element-plus';
 import { adminApi } from '@eep/shared';
-import type { DailyEnergyReport } from '@eep/shared';
+import type { DailyEnergyReport, DailyReportAux } from '@eep/shared';
 import type { TableColumn as LocalColumn } from '@/components/table-types';
 import { energyUsageOption } from '@/utils/charts';
 import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
-import ChartPanel from '@/components/ChartPanel.vue';
 
 type Granularity = 'day' | 'month' | 'year';
 const granularity = ref<Granularity>('day');
@@ -165,49 +164,77 @@ function exportCsv() {
   ElMessage.success('已导出 CSV（缺数格为空，不是 0）');
 }
 
-/* ════════ 图表（页面展示与 HTML 导出同一份配置）════════ */
-const labels = computed(() => report.value?.days.map((d) => d.day) ?? []);
+/* ════════ HTML 导出的图表分节（页面不画图 —— 线别太多，界面只保留文本表）════════
+ * 结构：全厂概览一节 + 各线各自一节 + 辅机各分项各自一节；
+ * 每节单一主题曲线，辅机分项的单耗线带标准虚线（与配置同源）。 */
+interface ExportSection {
+  title: string;
+  option: ReturnType<typeof energyUsageOption>;
+}
 
-/** 图 1：全厂总用电（柱）+ 产量（柱）+ 电单耗（线） */
-const chartWhole = computed(() => {
-  const r = report.value;
-  if (!r || !r.days.length) return null;
-  return energyUsageOption(labels.value, [
-    { key: 'kwh', name: '总用电', unit: 'kWh', color: '#1664ff', data: r.days.map((d) => d.totalKwh), type: 'bar' },
-    { key: 'output', name: '产量', unit: '标箱', color: '#2a814b', data: r.days.map((d) => d.totalOutput), type: 'bar' },
-    { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: '#722ed1', data: r.days.map((d) => d.totalUnitKwh) }
-  ]);
-});
+function buildExportSections(r: DailyEnergyReport): ExportSection[] {
+  const labels = r.days.map((d) => d.day);
+  const sections: ExportSection[] = [];
+  const lineColor = '#1664ff';
+  const outColor = '#2a814b';
+  const unitColor = '#722ed1';
 
-/** 图 2：水利用率 + 水 / 汽单耗 */
-const chartWater = computed(() => {
-  const r = report.value;
-  if (!r || !r.days.length) return null;
-  return energyUsageOption(labels.value, [
-    { key: 'util', name: '水利用率', unit: '%', color: '#1664ff', data: r.days.map((d) => d.waterUtilization ?? null) },
-    { key: 'water', name: '水单耗', unit: 'kg/标箱', color: '#387bff', data: r.days.map((d) => d.waterUnitKg) },
-    { key: 'steam', name: '汽单耗', unit: 'kg/标箱', color: '#bd7e00', data: r.days.map((d) => d.steamUnitKg) }
-  ]);
-});
+  // 全厂概览：总用电柱 + 产量柱 + 电单耗线 + 水利用率线
+  sections.push({
+    title: '全厂概览',
+    option: energyUsageOption(labels, [
+      { key: 'kwh', name: '总用电', unit: 'kWh', color: lineColor, data: r.days.map((d) => d.totalKwh), type: 'bar' },
+      { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
+      { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: unitColor, data: r.days.map((d) => d.totalUnitKwh) },
+      { key: 'util', name: '水利用率', unit: '%', color: '#387bff', data: r.days.map((d) => d.waterUtilization ?? null) }
+    ])
+  });
 
-/** 图 3：各线电单耗曲线 */
-const chartLines = computed(() => {
-  const r = report.value;
-  if (!r || !r.days.length) return null;
-  const palette = ['#1664ff', '#387bff', '#722ed1', '#2a814b', '#bd7e00', '#d7312a'];
-  return energyUsageOption(
-    labels.value,
-    r.lines.map((ln, i) => ({
-      key: ln.code,
-      name: `${ln.name}电单耗`,
-      unit: 'kWh/标箱',
-      color: palette[i % palette.length],
-      data: r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null)
-    }))
-  );
-});
+  // 各产线：一线相关信息曲线图 …… 用电柱 + 产量柱 + 电单耗线
+  for (const ln of r.lines) {
+    sections.push({
+      title: `${ln.name}相关信息曲线图`,
+      option: energyUsageOption(labels, [
+        { key: 'kwh', name: '用电', unit: 'kWh', color: lineColor, data: r.days.map((d) => d.lines[ln.code]?.kwh ?? null), type: 'bar' },
+        { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.lines[ln.code]?.output ?? null), type: 'bar' },
+        { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: unitColor, data: r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null) }
+      ])
+    });
+  }
 
-const hasChart = computed(() => !!(chartWhole.value && chartWater.value && chartLines.value));
+  // 辅机各分项：瓶胚（只计电量）；冰水 / 高低压 / 辅机整体（电量柱 + 单耗线带标准虚线）
+  const auxDefs: {
+    title: string;
+    kwhKey: keyof DailyReportAux;
+    kwhLabel: string;
+    unitKey?: keyof DailyReportAux;
+    unitLabel?: string;
+    std?: number | null;
+  }[] = [
+    { title: '辅机-瓶胚相关信息曲线图', kwhKey: 'preformKwh', kwhLabel: '瓶胚用电' },
+    { title: '辅机-冰水相关信息曲线图', kwhKey: 'iceKwh', kwhLabel: '冰水用电', unitKey: 'iceUnitKwh', unitLabel: '冰水单耗', std: r.auxStandards.ice },
+    { title: '辅机-高低压相关信息曲线图', kwhKey: 'airKwh', kwhLabel: '高低压用电', unitKey: 'airUnitKwh', unitLabel: '高低压单耗', std: r.auxStandards.air },
+    { title: '辅机整体(冰水+高低压)相关信息曲线图', kwhKey: 'auxAllKwh', kwhLabel: '辅机整体用电', unitKey: 'auxAllUnitKwh', unitLabel: '辅机整体单耗', std: r.auxStandards.auxAll }
+  ];
+  for (const def of auxDefs) {
+    const series: Parameters<typeof energyUsageOption>[1] = [
+      { key: 'kwh', name: def.kwhLabel, unit: 'kWh', color: lineColor, data: r.days.map((d) => d.aux?.[def.kwhKey] ?? null), type: 'bar' }
+    ];
+    const unitKey = def.unitKey;
+    if (unitKey) {
+      series.push({
+        key: 'unit',
+        name: def.unitLabel ?? '',
+        unit: 'kWh/标箱',
+        color: unitColor,
+        data: r.days.map((d) => d.aux?.[unitKey] ?? null),
+        standard: def.std ?? null
+      });
+    }
+    sections.push({ title: def.title, option: energyUsageOption(labels, series) });
+  }
+  return sections;
+}
 
 /* ════════ HTML 可视化导出（自包含：内嵌 echarts 运行时）════════ */
 /** 从当前页面已加载的 script 里找到 echarts 运行时并取源码；拿不到用 CDN 兜底 */
@@ -258,9 +285,7 @@ async function exportHtml() {
     ? `<script>${echartsJs}<\/script>`
     : `<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"><\/script>`;
 
-  // 与页面同一份 option 构建器 —— 导出的图与页面看到的完全一致
-  const options = [chartWhole.value, chartWater.value, chartLines.value].filter(Boolean);
-  const titles = ['全厂用电 · 产量 · 电单耗', '水利用率与水 / 汽单耗', '各线电单耗'];
+  const sections = buildExportSections(r);
 
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -273,7 +298,7 @@ async function exportHtml() {
   .meta { color: #86909c; font-size: 12px; margin-bottom: 16px; }
   .card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
   .card h3 { font-size: 15px; margin: 0 0 12px; }
-  .chart { width: 100%; height: 360px; }
+  .chart { width: 100%; height: 340px; }
   .table-wrap { overflow: auto; max-height: 70vh; }
   table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
   th, td { border: 1px solid #eaedf1; padding: 6px 10px; text-align: right; }
@@ -287,8 +312,8 @@ async function exportHtml() {
 <body>
 <h1>能源${GRAN_LABEL[granularity.value]}（${r.from} ~ ${r.to}）</h1>
 <div class="meta">${r.note ?? ''}<br>导出时间：${new Date().toLocaleString('zh-CN')}</div>
-${options.map((_opt, i) => `
-<div class="card"><h3>${titles[i] ?? ''}</h3><div class="chart" id="chart-${i}"></div></div>`).join('\n')}
+${sections.map((sec, i) => `
+<div class="card"><h3>${sec.title}</h3><div class="chart" id="chart-${i}"></div></div>`).join('\n')}
 <div class="card"><h3>数据明细</h3><div class="table-wrap"><table>
 <thead><tr>${headHtml}</tr></thead>
 <tbody>
@@ -297,7 +322,7 @@ ${rowsHtml}
 </table></div></div>
 ${echartsTag}
 <script>
-const OPTIONS = ${JSON.stringify(options)};
+const OPTIONS = ${JSON.stringify(sections.map((sec) => sec.option))};
 document.querySelectorAll('.chart').forEach((el, i) => {
   if (!OPTIONS[i]) return;
   const chart = echarts.init(el);
@@ -357,23 +382,6 @@ const tableFetch = async () => ({
       </div>
     </el-card>
 
-    <template v-if="hasChart">
-      <div class="chart-grid">
-        <el-card shadow="never" class="chart-card">
-          <template #header><span>全厂用电 · 产量 · 电单耗</span></template>
-          <ChartPanel title="" :option="chartWhole" :height="300" />
-        </el-card>
-        <el-card shadow="never" class="chart-card">
-          <template #header><span>水利用率与水 / 汽单耗</span></template>
-          <ChartPanel title="" :option="chartWater" :height="300" />
-        </el-card>
-        <el-card shadow="never" class="chart-card chart-card--wide">
-          <template #header><span>各线电单耗</span></template>
-          <ChartPanel title="" :option="chartLines" :height="300" />
-        </el-card>
-      </div>
-    </template>
-
     <el-card shadow="never">
       <TablePage
         :columns="columns"
@@ -399,11 +407,4 @@ const tableFetch = async () => ({
 .query-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .label { font-size: 13px; color: var(--el-text-color-regular); }
 .hint { font-size: 12px; color: var(--el-text-color-secondary); }
-.chart-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 16px;
-  margin-bottom: 16px;
-}
-.chart-card--wide { grid-column: 1 / -1; }
 </style>
