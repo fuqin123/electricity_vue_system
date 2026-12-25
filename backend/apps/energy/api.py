@@ -2388,7 +2388,17 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
             "from": from_d.isoformat(),
             "to": to_d.isoformat(),
             "granularity": granularity,
-            "lines": [{"code": ln.line_code, "name": ln.line_name} for ln in lines],
+            "lines": [
+                {
+                    "code": ln.line_code,
+                    "name": ln.line_name,
+                    # 该线标准单耗（kWh/标箱，按当前产品容量匹配）—— HTML 报告各线节的标准虚线用
+                    "standard": STD.standard_for_line(ln, EnergyType.ELECTRIC),
+                }
+                for ln in lines
+            ],
+            # 车间整体标准（全厂概览节的电单耗虚线）
+            "workshopStandard": STD.workshop_standard(EnergyType.ELECTRIC),
             # 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --）
             "auxStandards": aux_standards,
             "days": days_out,

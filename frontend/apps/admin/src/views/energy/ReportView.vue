@@ -175,34 +175,69 @@ interface ExportSection {
 function buildExportSections(r: DailyEnergyReport): ExportSection[] {
   const labels = r.days.map((d) => d.day);
   const sections: ExportSection[] = [];
-  const lineColor = '#1664ff';
+  const kwhColor = '#1664ff';
   const outColor = '#2a814b';
   const unitColor = '#722ed1';
+  // 现场口径（2026-12-25）：用电一律曲线，只有产量用柱状图；
+  // 单耗线带该口径的标准虚线（未标定不画）
+  const usageSeries = (name: string, data: (number | null)[]) => ({
+    key: 'kwh',
+    name: `${name}用电量`,
+    unit: 'kWh',
+    color: kwhColor,
+    data,
+    type: 'line' as const
+  });
+  const outputSeries = (data: (number | null)[]) => ({
+    key: 'output',
+    name: '产量',
+    unit: '标箱',
+    color: outColor,
+    data,
+    type: 'bar' as const
+  });
+  const unitSeries = (name: string, data: (number | null)[], standard: number | null | undefined) => ({
+    key: 'unit',
+    name: `${name}单耗`,
+    unit: 'kWh/标箱',
+    color: unitColor,
+    data,
+    standard: standard ?? null
+  });
 
-  // 全厂概览：总用电柱 + 产量柱 + 电单耗线 + 水利用率线
+  // 全厂概览：只有用电概括 —— 用电曲线 + 产量柱 + 电单耗线（车间标准虚线）
   sections.push({
-    title: '全厂概览',
+    title: '全厂用电概览',
     option: energyUsageOption(labels, [
-      { key: 'kwh', name: '总用电', unit: 'kWh', color: lineColor, data: r.days.map((d) => d.totalKwh), type: 'bar' },
-      { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
-      { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: unitColor, data: r.days.map((d) => d.totalUnitKwh) },
-      { key: 'util', name: '水利用率', unit: '%', color: '#387bff', data: r.days.map((d) => d.waterUtilization ?? null) }
+      usageSeries('全厂', r.days.map((d) => d.totalKwh)),
+      outputSeries(r.days.map((d) => d.totalOutput)),
+      unitSeries('全厂电', r.days.map((d) => d.totalUnitKwh), r.workshopStandard)
     ])
   });
 
-  // 各产线：一线相关信息曲线图 …… 用电柱 + 产量柱 + 电单耗线
+  // 各产线：一线相关信息曲线图 …… 用电曲线 + 产量柱 + 电单耗线（该线标准虚线）
   for (const ln of r.lines) {
     sections.push({
       title: `${ln.name}相关信息曲线图`,
       option: energyUsageOption(labels, [
-        { key: 'kwh', name: '用电', unit: 'kWh', color: lineColor, data: r.days.map((d) => d.lines[ln.code]?.kwh ?? null), type: 'bar' },
-        { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.lines[ln.code]?.output ?? null), type: 'bar' },
-        { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: unitColor, data: r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null) }
+        usageSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.kwh ?? null)),
+        outputSeries(r.days.map((d) => d.lines[ln.code]?.output ?? null)),
+        unitSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null), ln.standard)
       ])
     });
   }
 
-  // 辅机各分项：瓶胚（只计电量）；冰水 / 高低压 / 辅机整体（电量柱 + 单耗线带标准虚线）
+  // 水 / 汽单独呈现：水单耗 + 水利用率 + 汽单耗
+  sections.push({
+    title: '水 / 汽单耗与水利用率',
+    option: energyUsageOption(labels, [
+      { key: 'util', name: '水利用率', unit: '%', color: '#1664ff', data: r.days.map((d) => d.waterUtilization ?? null) },
+      { key: 'water', name: '水单耗', unit: 'kg/标箱', color: '#387bff', data: r.days.map((d) => d.waterUnitKg) },
+      { key: 'steam', name: '汽单耗', unit: 'kg/标箱', color: '#bd7e00', data: r.days.map((d) => d.steamUnitKg) }
+    ])
+  });
+
+  // 辅机各分项：瓶胚（只计电量，无单耗）；冰水 / 高低压 / 整体（用电曲线 + 单耗线带标准虚线）
   const auxDefs: {
     title: string;
     kwhKey: keyof DailyReportAux;
@@ -211,14 +246,14 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
     unitLabel?: string;
     std?: number | null;
   }[] = [
-    { title: '辅机-瓶胚相关信息曲线图', kwhKey: 'preformKwh', kwhLabel: '瓶胚用电' },
-    { title: '辅机-冰水相关信息曲线图', kwhKey: 'iceKwh', kwhLabel: '冰水用电', unitKey: 'iceUnitKwh', unitLabel: '冰水单耗', std: r.auxStandards.ice },
-    { title: '辅机-高低压相关信息曲线图', kwhKey: 'airKwh', kwhLabel: '高低压用电', unitKey: 'airUnitKwh', unitLabel: '高低压单耗', std: r.auxStandards.air },
-    { title: '辅机整体(冰水+高低压)相关信息曲线图', kwhKey: 'auxAllKwh', kwhLabel: '辅机整体用电', unitKey: 'auxAllUnitKwh', unitLabel: '辅机整体单耗', std: r.auxStandards.auxAll }
+    { title: '辅机-瓶胚相关信息曲线图', kwhKey: 'preformKwh', kwhLabel: '瓶胚' },
+    { title: '辅机-冰水相关信息曲线图', kwhKey: 'iceKwh', kwhLabel: '冰水', unitKey: 'iceUnitKwh', unitLabel: '冰水', std: r.auxStandards.ice },
+    { title: '辅机-高低压相关信息曲线图', kwhKey: 'airKwh', kwhLabel: '高低压', unitKey: 'airUnitKwh', unitLabel: '高低压', std: r.auxStandards.air },
+    { title: '辅机整体(冰水+高低压)相关信息曲线图', kwhKey: 'auxAllKwh', kwhLabel: '辅机整体', unitKey: 'auxAllUnitKwh', unitLabel: '辅机整体', std: r.auxStandards.auxAll }
   ];
   for (const def of auxDefs) {
     const series: Parameters<typeof energyUsageOption>[1] = [
-      { key: 'kwh', name: def.kwhLabel, unit: 'kWh', color: lineColor, data: r.days.map((d) => d.aux?.[def.kwhKey] ?? null), type: 'bar' }
+      usageSeries(def.kwhLabel, r.days.map((d) => d.aux?.[def.kwhKey] ?? null))
     ];
     const unitKey = def.unitKey;
     if (unitKey) {
