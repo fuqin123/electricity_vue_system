@@ -44,6 +44,7 @@
 
 from __future__ import annotations
 
+import calendar
 import csv
 import json
 import logging
@@ -66,6 +67,7 @@ from eep import conf
 
 from .collectors import build_collector
 from .models import (
+    CostWaterDaily,
     EnergyAlarm,
     EnergyYearly,
     EnergyMonthly,
@@ -1670,6 +1672,7 @@ def admin_feishu_alert_logs(request: HttpRequest) -> JsonResponse:
             "threshold": x.threshold,
             "messageId": x.message_id,
             "sentAt": x.sent_at,
+            "note": x.note,
         }
         for x in FeishuAlertLog.objects.select_related("line").order_by("-sent_at")[:500]
     ]
@@ -2218,6 +2221,10 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
     数据源 `S.period_rows`：已结算生产日读日汇总（含估算值），当日 / 未结算周期
     自动现算——与数据中心同口径。`from` / `to` 为生产日开始日期（YYYY-MM-DD），
     默认近 7 个生产日（含今天），单次最多 92 天。
+
+    `granularity`（v1.14.0）：day（默认，逐生产日）/ month（逐自然月）/ year
+    （逐年）——月 / 年行由对应的月 / 年汇总表现算，辅机分项与水利用率同口径
+    聚合到对应周期，日报 / 周报 / 月报 / 年报共用一张表。
     """
     now = datetime.now()
     today = B.production_day(now)
@@ -2230,6 +2237,9 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         except ValueError:
             return None
 
+    granularity = (request.GET.get("granularity") or "day").lower()
+    if granularity not in ("day", "month", "year"):
+        return json_err("granularity 必须是 day / month / year")
     from_d = _parse(request.GET.get("from"), today - timedelta(days=6))
     to_d = _parse(request.GET.get("to"), today)
     if from_d is None or to_d is None:
@@ -2239,23 +2249,41 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
     if (to_d - from_d).days > 92:
         return json_err("单次最多查询 92 天，请缩小范围")
 
-    days = [from_d + timedelta(days=i) for i in range((to_d - from_d).days + 1)]
-    keys = [d.isoformat() for d in days]
+    if granularity == "day":
+        periods = [(d.isoformat(), d, d) for d in (from_d + timedelta(days=i) for i in range((to_d - from_d).days + 1))]
+        dim = PeriodSummary.DIM_DAY
+    elif granularity == "month":
+        periods = []
+        cursor = from_d.replace(day=1)
+        while cursor <= to_d:
+            periods.append((cursor.strftime("%Y-%m"), cursor, date_cls(cursor.year, cursor.month, calendar.monthrange(cursor.year, cursor.month)[1])))
+            cursor = date_cls(cursor.year + (cursor.month == 12), cursor.month % 12 + 1, 1)
+        dim = PeriodSummary.DIM_MONTH
+        if len(periods) > 60:
+            return json_err("月报单次最多 60 个月，请缩小范围")
+    else:
+        periods = [(str(y), date_cls(y, 1, 1), date_cls(y, 12, 31)) for y in range(from_d.year, to_d.year + 1)]
+        dim = PeriodSummary.DIM_YEAR
+        if len(periods) > 12:
+            return json_err("年报单次最多 12 年，请缩小范围")
+    keys = [key for key, _s, _e in periods]
+
     lines = list(ProductionLine.lines_qs().order_by("sort", "line_code"))
     aux_nodes = list(
         ProductionLine.objects.filter(node_type=ProductionLine.NODE_AUX).order_by("sort", "line_code")
     )
 
-    ws_rows = S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_WORKSHOP, None, keys, now=now)
+    ws_rows = S.period_rows(dim, PeriodSummary.SCOPE_WORKSHOP, None, keys, now=now)
     line_rows = {
-        ln.line_code: S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_LINE, ln, keys, now=now)
+        ln.line_code: S.period_rows(dim, PeriodSummary.SCOPE_LINE, ln, keys, now=now)
         for ln in lines
     }
     aux_rows = {
-        aux.line_code: S.period_rows(PeriodSummary.DIM_DAY, PeriodSummary.SCOPE_LINE, aux, keys, now=now)
+        aux.line_code: S.period_rows(dim, PeriodSummary.SCOPE_LINE, aux, keys, now=now)
         for aux in aux_nodes
     }
-    # 辅机分项（冰水 / 高低压 / 瓶胚）：节点级汇总行拆不出这些组，直接按小时表分组合计
+    # 辅机分项（冰水 / 高低压 / 瓶胚）：节点级汇总行拆不出这些组，按小时表分组
+    # 合计到「生产日」再聚合到查询周期（月 / 年 = 各生产日之和）
     aux_groups = _aux_electric_groups()
     aux_days = {name: _kwh_by_day(meters, from_d, to_d) for name, meters in aux_groups.items()}
     aux_standards = {
@@ -2263,6 +2291,21 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         "air": STD.category_standard(WorkshopStandard.CATEGORY_AIR),
         "auxAll": STD.category_standard(WorkshopStandard.CATEGORY_AUX_ALL),
     }
+
+    def _aux_period_total(buckets: dict[date_cls, Decimal], p_start: date_cls, p_end: date_cls) -> Decimal | None:
+        vals = [v for d, v in buckets.items() if p_start <= d <= p_end and v is not None]
+        return sum(vals, Decimal(0)) if vals else None
+
+    # 水利用率（v1.14.0）：成本水 × 0.65 ÷ 总用水量 × 100%（成本水每日一个数，
+    # 月 / 年按期内求和；缺任一项该行如实 --）
+    cost_rows = {
+        r.stat_date: float(r.total_water_usage)
+        for r in CostWaterDaily.objects.filter(stat_date__gte=from_d, stat_date__lte=to_d)
+    }
+
+    def _cost_water_in(p_start: date_cls, p_end: date_cls) -> float | None:
+        vals = [v for d, v in cost_rows.items() if p_start <= d <= p_end]
+        return sum(vals) if vals else None
 
     def _num(v) -> float | None:
         return float(v) if v is not None else None
@@ -2273,8 +2316,7 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         return round(float(a) / float(b), 3)
 
     days_out: list[dict] = []
-    for d in days:
-        key = d.isoformat()
+    for key, p_start, p_end in periods:
         cells: dict[str, dict] = {}
         kwh_parts: list[Decimal] = []
         out_parts: list[Decimal] = []
@@ -2294,11 +2336,14 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         aux_kwh_parts = [aux_rows[a.line_code][key].kwh for a in aux_nodes]
         aux_kwh_parts = [v for v in aux_kwh_parts if v is not None]
         ws = ws_rows[key]
-        ice_kwh = _num(aux_days["ice"].get(d))
-        air_kwh = _num(aux_days["air"].get(d))
+        preform_kwh = _aux_period_total(aux_days["preform"], p_start, p_end)
+        ice_kwh = _aux_period_total(aux_days["ice"], p_start, p_end)
+        air_kwh = _aux_period_total(aux_days["air"], p_start, p_end)
         aux_all = None
-        if aux_days["ice"].get(d) is not None or aux_days["air"].get(d) is not None:
-            aux_all = float(aux_days["ice"].get(d) or 0) + float(aux_days["air"].get(d) or 0)
+        if ice_kwh is not None or air_kwh is not None:
+            aux_all = float(ice_kwh or 0) + float(air_kwh or 0)
+        water_t = _num(ws.water_t)
+        cost_t = _cost_water_in(p_start, p_end)
         days_out.append(
             {
                 "day": key,
@@ -2307,7 +2352,7 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
                 "lineOutputSubtotal": _num(sum(out_parts, Decimal(0))) if out_parts else None,
                 # ── 辅机分项（v1.14.0）：瓶胚只计电量；单耗 = 用量 ÷ 全厂产量 ──
                 "aux": {
-                    "preformKwh": _num(aux_days["preform"].get(d)),
+                    "preformKwh": _num(preform_kwh),
                     "iceKwh": ice_kwh,
                     "iceUnitKwh": _div(ice_kwh, _num(ws.output)),
                     "airKwh": air_kwh,
@@ -2317,7 +2362,10 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
                 },
                 "auxKwh": _num(sum(aux_kwh_parts, Decimal(0))) if aux_kwh_parts else None,
                 "totalKwh": _num(ws.kwh),
-                "waterT": _num(ws.water_t),
+                "waterT": water_t,
+                "costWaterT": cost_t,
+                # 水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%（与成本水页同公式）
+                "waterUtilization": CW._utilization(cost_t, water_t),
                 "steamT": _num(ws.steam_t),
                 "totalOutput": _num(ws.output),
                 "totalUnitKwh": _div(ws.kwh, ws.output),
@@ -2339,13 +2387,15 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
         {
             "from": from_d.isoformat(),
             "to": to_d.isoformat(),
+            "granularity": granularity,
             "lines": [{"code": ln.line_code, "name": ln.line_name} for ln in lines],
             # 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --）
             "auxStandards": aux_standards,
             "days": days_out,
             "note": "生产日 06:00—次日 06:00；单耗口径：电 kWh/标箱、水 / 汽 kg/标箱；"
             "线别电量含该线瓶胚（吹瓶机）电表；辅机分项单耗 = 用量 ÷ 全厂产量，"
-            "瓶胚只计电量不算单耗；当日为实时数，06:30 结算后与日汇总一致。",
+            "瓶胚只计电量不算单耗；水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%；"
+            "当日为实时数，06:30 结算后与日汇总一致。",
         }
     )
 

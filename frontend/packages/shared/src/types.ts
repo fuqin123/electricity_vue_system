@@ -586,6 +586,10 @@ export interface DailyEnergyReportRow {
   totalKwh: number | null;
   /** 全厂用水量（t） */
   waterT: number | null;
+  /** 成本水用量（t，外部接口每日一个数；缺失为 null） */
+  costWaterT?: number | null;
+  /** 水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%（%）；缺失为 null */
+  waterUtilization?: number | null;
   /** 全厂用汽量（t） */
   steamT: number | null;
   /** 全厂产量（标箱） */
@@ -599,10 +603,11 @@ export interface DailyEnergyReportRow {
   quality: string;
 }
 
-/** 能源日报查询结果 */
+/** 能源报表查询结果（granularity：day 逐生产日 / month 逐月 / year 逐年） */
 export interface DailyEnergyReport {
   from: string;
   to: string;
+  granularity: 'day' | 'month' | 'year';
   lines: { code: string; name: string }[];
   /** 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --） */
   auxStandards: { ice: number | null; air: number | null; auxAll: number | null };

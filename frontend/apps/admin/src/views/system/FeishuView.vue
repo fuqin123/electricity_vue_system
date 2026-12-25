@@ -66,14 +66,17 @@ async function sendTest() {
 }
 
 const logColumns: TableColumn[] = [
-  { prop: 'sentAt', label: '发送时间', width: 170, mono: true },
-  { prop: 'energy', label: '能源', width: 80, slot: 'col-energy' },
-  { prop: 'lineCode', label: '产线', width: 100 },
-  { prop: 'date', label: '日期', width: 110, mono: true },
-  { prop: 'hour', label: '小时', width: 80, slot: 'col-hour' },
-  { prop: 'usage', label: '用量', width: 110, mono: true },
-  { prop: 'output', label: '产量（标箱）', width: 120, mono: true },
-  { prop: 'threshold', label: '阈值', width: 110, mono: true }
+  // v1.14.0：列一律 min-width —— 固定 width 时 el-table 不把剩余空间分给任何列，
+  // 整行缩在左边、右侧大片留空（现场反馈 2026-12-25）
+  { prop: 'sentAt', label: '发送时间', minWidth: 170, mono: true },
+  { prop: 'energy', label: '能源', minWidth: 80, slot: 'col-energy' },
+  { prop: 'lineCode', label: '产线', minWidth: 100 },
+  { prop: 'date', label: '日期', minWidth: 110, mono: true },
+  { prop: 'hour', label: '小时', minWidth: 80, slot: 'col-hour' },
+  { prop: 'note', label: '范围 / 说明', minWidth: 300 },
+  { prop: 'usage', label: '用量', minWidth: 110, mono: true },
+  { prop: 'output', label: '产量（标箱）', minWidth: 120, mono: true },
+  { prop: 'threshold', label: '阈值 / 标准', minWidth: 110, mono: true }
 ];
 
 function fetchLogs(query: PageQuery): Promise<PageResult<FeishuAlertLogRow>> {
@@ -106,38 +109,40 @@ onMounted(loadConfig);
         </div>
       </template>
 
-      <el-form label-width="120px" label-position="right" style="max-width: 720px">
-        <el-form-item label="应用 ID">
-          <el-input v-model="config.appId" placeholder="cli_xxxxxxxxxxxx" />
-        </el-form-item>
-        <el-form-item label="应用密钥">
-          <el-input
-            v-model="config.appSecret"
-            type="password"
-            show-password
-            :placeholder="config.hasSecret ? '已设置，留空表示不修改' : '请输入应用密钥'"
-          />
-        </el-form-item>
-        <el-form-item label="群聊 ID">
-          <el-input v-model="config.chatId" placeholder="oc_xxxxxxxxxxxx" />
-        </el-form-item>
+      <!-- v1.14.0：凭据与阈值横向排列，铺满卡片宽度（现场反馈：右侧留空） -->
+      <el-form label-position="top">
+        <div class="form-row">
+          <el-form-item label="应用 ID" class="grow">
+            <el-input v-model="config.appId" placeholder="cli_xxxxxxxxxxxx" />
+          </el-form-item>
+          <el-form-item label="应用密钥" class="grow">
+            <el-input
+              v-model="config.appSecret"
+              type="password"
+              show-password
+              :placeholder="config.hasSecret ? '已设置，留空表示不修改' : '请输入应用密钥'"
+            />
+          </el-form-item>
+          <el-form-item label="群聊 ID" class="grow">
+            <el-input v-model="config.chatId" placeholder="oc_xxxxxxxxxxxx" />
+          </el-form-item>
+        </div>
 
-        <el-divider content-position="left">异常判断阈值</el-divider>
-        <el-form-item label="产线用电阈值">
-          <el-input-number v-model="config.electricThreshold" :min="0" :precision="3" :step="10" />
-          <span class="form-hint">kWh / 小时；该产线该小时产量为 0 且用电超过此值时提醒</span>
-        </el-form-item>
-        <el-form-item label="全车间用水阈值">
-          <el-input-number v-model="config.waterThreshold" :min="0" :precision="3" :step="1" />
-          <span class="form-hint">t / 小时；全车间该小时产量为 0 且用水超过此值时提醒</span>
-        </el-form-item>
-        <el-form-item label="全车间用汽阈值">
-          <el-input-number v-model="config.steamThreshold" :min="0" :precision="3" :step="1" />
-          <span class="form-hint">t / 小时；全车间该小时产量为 0 且用汽超过此值时提醒</span>
-        </el-form-item>
-        <el-form-item label=" ">
-          <span class="form-hint">阈值为 0 表示该类通知不启用。</span>
-        </el-form-item>
+        <el-divider content-position="left">异常判断阈值（为 0 表示该类通知不启用）</el-divider>
+        <div class="form-row">
+          <el-form-item label="产线用电阈值（kWh / 小时）" class="grow">
+            <el-input-number v-model="config.electricThreshold" :min="0" :precision="3" :step="10" style="width: 100%" />
+            <span class="form-hint">该产线该小时产量为 0 且用电超过此值时提醒</span>
+          </el-form-item>
+          <el-form-item label="全车间用水阈值（t / 小时）" class="grow">
+            <el-input-number v-model="config.waterThreshold" :min="0" :precision="3" :step="1" style="width: 100%" />
+            <span class="form-hint">全车间该小时产量为 0 且用水超过此值时提醒</span>
+          </el-form-item>
+          <el-form-item label="全车间用汽阈值（t / 小时）" class="grow">
+            <el-input-number v-model="config.steamThreshold" :min="0" :precision="3" :step="1" style="width: 100%" />
+            <span class="form-hint">全车间该小时产量为 0 且用汽超过此值时提醒</span>
+          </el-form-item>
+        </div>
         <el-form-item>
           <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
           <el-button :loading="testing" @click="sendTest">发送测试消息</el-button>
@@ -169,8 +174,17 @@ onMounted(loadConfig);
   justify-content: space-between;
 }
 .form-hint {
-  margin-left: 12px;
+  display: block;
   font-size: 12px;
+  line-height: 1.5;
   color: var(--el-text-color-secondary);
 }
+.form-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+.form-row .el-form-item { flex: 1 1 240px; min-width: 220px; }
+.form-row .el-form-item.grow { flex: 1 1 260px; }
 </style>

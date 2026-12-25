@@ -7628,6 +7628,46 @@ class DailyEnergyReportTests(TestCase):
         self.assertIsNone(rows[(self.DAY + timedelta(days=1)).isoformat()]["aux"]["iceKwh"])
         self.assertEqual(rows[day2.isoformat()]["aux"]["iceKwh"], 24.0, "to_d 当天必须按 day_of_hour 归桶")
 
+    def test_月报粒度与水利用率(self):
+        """v1.14.0：granularity=month 行 = 自然月；水利用率 = 成本水×0.65÷水×100%。"""
+        from apps.energy.models import CostWaterDaily
+
+        self._hourly(self.m1, self.DAY, 10)
+        self._hourly(self.mw, self.DAY, 1)
+        S.summarize_days(self.DAY)
+        # 月行读 energy_monthly（生产由 rollup 每日维护），测试里现跑一次月汇总
+        S.summarize_periods(S.DIM_MONTH, S.recent_months(1, datetime(self.DAY.year, self.DAY.month, 15)), datetime(self.DAY.year, self.DAY.month, 15, 12))
+        for i in range(6):
+            stat_date, stat_hour = B.hour_bucket(self.DAY, i)
+            ProductionHourly.objects.create(
+                line=self.line1, stat_date=stat_date, stat_hour=stat_hour,
+                output=Decimal("20"), quality=ProductionHourly.Q_OK, source=ProductionHourly.SOURCE_PLC,
+            )
+        # 成本水：生产日当天一行 6t → 利用率 = 6×0.65÷24t×100 = 16.25%
+        CostWaterDaily.objects.create(stat_date=self.DAY, total_water_usage=Decimal("6"))
+
+        res = Client().get(
+            "/api/admin/report/daily-energy",
+            {"from": self.DAY.isoformat(), "to": self.DAY.isoformat(), "granularity": "month"},
+        )
+        self.assertEqual(res.status_code, 200, res.content)
+        body = res.json()
+        self.assertEqual(body["granularity"], "month")
+        self.assertEqual(len(body["days"]), 1)
+        row = body["days"][0]
+        self.assertEqual(row["day"], self.DAY.strftime("%Y-%m"))
+        self.assertEqual(row["totalKwh"], 240.0, "月行电量 = 该月各生产日之和")
+        self.assertEqual(row["totalOutput"], 120.0)
+        self.assertEqual(row["waterT"], 24.0)
+        self.assertEqual(row["costWaterT"], 6.0)
+        self.assertEqual(row["waterUtilization"], 16.25, "6×0.65÷24×100")
+        # 日粒度同样带水利用率
+        res2 = Client().get(
+            "/api/admin/report/daily-energy",
+            {"from": self.DAY.isoformat(), "to": self.DAY.isoformat()},
+        )
+        self.assertEqual(res2.json()["days"][0]["waterUtilization"], 16.25)
+
     def test_日报参数校验(self):
         c = Client()
         res = c.get("/api/admin/report/daily-energy", {"from": "2026-11-20", "to": "2026-11-19"})

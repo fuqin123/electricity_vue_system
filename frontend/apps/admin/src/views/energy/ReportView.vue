@@ -1,21 +1,31 @@
 <script setup lang="ts">
 /**
- * ReportView —— 能源日报（v1.13.5）
- * 按生产日逐日：各线用电 / 产量 / 电单耗 + 线别小计（含瓶胚 / 吹瓶机电表）
- * + 辅机小计 + 全厂总用电 / 水 / 汽 / 产量与全厂电 / 水 / 汽单耗。
+ * ReportView —— 能源报表（v1.13.5 日报；v1.14.0 日/月/年报 + 图表 + HTML 导出）
+ * 按粒度逐周期：各线用电 / 产量 / 电单耗 + 线别小计（含瓶胚 / 吹瓶机电表）
+ * + 辅机分项（含标准对比）+ 全厂总用电 / 水（含水利用率）/ 汽 / 产量与单耗。
  *
  * 口径（后端 /api/admin/report/daily-energy）：
- *   · 生产日 06:00—次日 06:00，from/to 是生产日开始日期；
- *   · 已结算生产日读日汇总（含估算值），当日自动现算，与数据中心同口径；
- *   · 单耗：电 kWh/标箱，水 / 汽 kg/标箱（= t×1000÷标箱）；
+ *   · 生产日 06:00—次日 06:00，from/to 是起始日期；granularity = day / month / year；
+ *   · 已结算周期读汇总（含估算值），当期自动现算，与数据中心同口径；
+ *   · 单耗：电 kWh/标箱，水 / 汽 kg/标箱；水利用率 = 成本水 × 0.65 ÷ 总用水 × 100%；
  *   · 单耗为 null = 产量缺 / 0，不算出来；缺数格显示 -- 不补 0。
+ *
+ * 导出：CSV（与页面同列同文本）与 **HTML 可视化报告**（自包含：内嵌当前页面
+ * 加载的 echarts 运行时 + 同一数据源的三张图，离线可看）。
  */
-import { computed, onMounted, ref } from 'vue';
+import { computed, ref } from 'vue';
 import { ElMessage } from 'element-plus';
-import { adminApi, type DailyEnergyReport } from '@eep/shared';
+import { adminApi } from '@eep/shared';
+import type { DailyEnergyReport } from '@eep/shared';
 import type { TableColumn as LocalColumn } from '@/components/table-types';
+import { energyUsageOption } from '@/utils/charts';
 import PageHeader from '@/components/PageHeader.vue';
 import TablePage from '@/components/TablePage.vue';
+import ChartPanel from '@/components/ChartPanel.vue';
+
+type Granularity = 'day' | 'month' | 'year';
+const granularity = ref<Granularity>('day');
+const GRAN_LABEL: Record<Granularity, string> = { day: '日报（按生产日）', month: '月报', year: '年报' };
 
 const range = ref<[string, string]>(defaultRange());
 const loading = ref(false);
@@ -36,7 +46,11 @@ async function load() {
   }
   loading.value = true;
   try {
-    report.value = await adminApi.getDailyEnergyReport({ from: range.value[0], to: range.value[1] });
+    report.value = await adminApi.getDailyEnergyReport({
+      from: range.value[0],
+      to: range.value[1],
+      granularity: granularity.value
+    });
   } catch (e) {
     ElMessage.error((e as Error).message);
   } finally {
@@ -44,14 +58,12 @@ async function load() {
   }
 }
 
-onMounted(load);
-
 /** 动态列：日期（固定左）+ 各线三列 + 线别小计 + 辅机分项（v1.14.0）+ 小计 / 全厂列 */
 const columns = computed<LocalColumn[]>(() => {
   const r = report.value;
   if (!r) return [];
   const list: LocalColumn[] = [
-    { prop: 'day', label: '生产日', width: 110, mono: true }
+    { prop: 'day', label: r.granularity === 'day' ? '生产日' : r.granularity === 'month' ? '月份' : '年份', width: 110, mono: true }
   ];
   for (const ln of r.lines) {
     list.push(
@@ -94,6 +106,8 @@ const columns = computed<LocalColumn[]>(() => {
     },
     { prop: 'totalKwh', label: '全厂总用电(kWh)', width: 140, mono: true, align: 'right' },
     { prop: 'waterT', label: '全厂用水(t)', width: 120, mono: true, align: 'right' },
+    { prop: 'costWaterT', label: '成本水(t)', width: 110, mono: true, align: 'right' },
+    { prop: 'waterUtilization', label: '水利用率(%)', width: 120, mono: true, align: 'right' },
     { prop: 'steamT', label: '全厂用汽(t)', width: 120, mono: true, align: 'right' },
     { prop: 'totalOutput', label: '全厂产量(标箱)', width: 130, mono: true, align: 'right' },
     { prop: 'totalUnitKwh', label: '全厂电单耗(kWh/标箱)', width: 160, mono: true, align: 'right' },
@@ -103,17 +117,6 @@ const columns = computed<LocalColumn[]>(() => {
   );
   return list;
 });
-
-/**
- * 「实际 / 标准」单耗格：两个都可能缺（未标定 / 产量 0），各自显示 --，不补 0。
- * 标准 = 车间/辅机标准单耗配置（kWh/标箱）；瓶胚没有单耗列（产量未接入）。
- */
-function unitWithStd(row: unknown, field: string, std: number | null | undefined): string {
-  const aux = (row as { aux?: Record<string, number | null> | null })?.aux ?? {};
-  const v = aux[field];
-  const f = (x: number | null | undefined) => (x === null || x === undefined ? '--' : String(x));
-  return `${f(v)} / ${f(std ?? null)}`;
-}
 
 const tableData = computed(() => report.value?.days ?? []);
 
@@ -125,6 +128,17 @@ function fmtCell(row: Record<string, unknown>, prop: string): string {
   if (v === 'estimated') return '含估算';
   if (v === 'missing') return '无数据';
   return String(v);
+}
+
+/**
+ * 「实际 / 标准」单耗格：两个都可能缺（未标定 / 产量 0），各自显示 --，不补 0。
+ * 标准 = 车间/辅机标准单耗配置（kWh/标箱）；瓶胚没有单耗列（产量未接入）。
+ */
+function unitWithStd(row: unknown, field: string, std: number | null | undefined): string {
+  const aux = (row as { aux?: Record<string, number | null> | null })?.aux ?? {};
+  const v = aux[field];
+  const f = (x: number | null | undefined) => (x === null || x === undefined ? '--' : String(x));
+  return `${f(v)} / ${f(std ?? null)}`;
 }
 
 /** 导出 CSV（与页面同数据同列；缺数格为空，不是 0；带 BOM 防 Excel 乱码） */
@@ -145,17 +159,174 @@ function exportCsv() {
   const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }));
   const a = document.createElement('a');
   a.href = url;
-  a.download = `能源日报_${r.from}_${r.to}.csv`;
+  a.download = `能源${GRAN_LABEL[granularity.value]}_${r.from}_${r.to}.csv`;
   a.click();
   URL.revokeObjectURL(url);
   ElMessage.success('已导出 CSV（缺数格为空，不是 0）');
 }
+
+/* ════════ 图表（页面展示与 HTML 导出同一份配置）════════ */
+const labels = computed(() => report.value?.days.map((d) => d.day) ?? []);
+
+/** 图 1：全厂总用电（柱）+ 产量（柱）+ 电单耗（线） */
+const chartWhole = computed(() => {
+  const r = report.value;
+  if (!r || !r.days.length) return null;
+  return energyUsageOption(labels.value, [
+    { key: 'kwh', name: '总用电', unit: 'kWh', color: '#1664ff', data: r.days.map((d) => d.totalKwh), type: 'bar' },
+    { key: 'output', name: '产量', unit: '标箱', color: '#2a814b', data: r.days.map((d) => d.totalOutput), type: 'bar' },
+    { key: 'unit', name: '电单耗', unit: 'kWh/标箱', color: '#722ed1', data: r.days.map((d) => d.totalUnitKwh) }
+  ]);
+});
+
+/** 图 2：水利用率 + 水 / 汽单耗 */
+const chartWater = computed(() => {
+  const r = report.value;
+  if (!r || !r.days.length) return null;
+  return energyUsageOption(labels.value, [
+    { key: 'util', name: '水利用率', unit: '%', color: '#1664ff', data: r.days.map((d) => d.waterUtilization ?? null) },
+    { key: 'water', name: '水单耗', unit: 'kg/标箱', color: '#387bff', data: r.days.map((d) => d.waterUnitKg) },
+    { key: 'steam', name: '汽单耗', unit: 'kg/标箱', color: '#bd7e00', data: r.days.map((d) => d.steamUnitKg) }
+  ]);
+});
+
+/** 图 3：各线电单耗曲线 */
+const chartLines = computed(() => {
+  const r = report.value;
+  if (!r || !r.days.length) return null;
+  const palette = ['#1664ff', '#387bff', '#722ed1', '#2a814b', '#bd7e00', '#d7312a'];
+  return energyUsageOption(
+    labels.value,
+    r.lines.map((ln, i) => ({
+      key: ln.code,
+      name: `${ln.name}电单耗`,
+      unit: 'kWh/标箱',
+      color: palette[i % palette.length],
+      data: r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null)
+    }))
+  );
+});
+
+const hasChart = computed(() => !!(chartWhole.value && chartWater.value && chartLines.value));
+
+/* ════════ HTML 可视化导出（自包含：内嵌 echarts 运行时）════════ */
+/** 从当前页面已加载的 script 里找到 echarts 运行时并取源码；拿不到用 CDN 兜底 */
+async function echartsSource(): Promise<string> {
+  const el = Array.from(document.querySelectorAll('script[src]')).find((s) =>
+    (s as HTMLScriptElement).src.includes('echarts')
+  ) as HTMLScriptElement | undefined;
+  if (el) {
+    try {
+      const res = await fetch(el.src);
+      if (res.ok) return await res.text();
+    } catch {
+      /* 网络/权限问题 → CDN 兜底 */
+    }
+  }
+  return '';
+}
+
+function downloadText(text: string, filename: string, mime = 'text/html;charset=utf-8') {
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function exportHtml() {
+  const r = report.value;
+  if (!r || !r.days.length) {
+    ElMessage.warning('当前没有可导出的数据');
+    return;
+  }
+  const cols = columns.value;
+  const rowsHtml = (r.days as unknown as Record<string, unknown>[]).map(
+    (row) =>
+      `<tr>${cols
+        .map((c) => {
+          const v = c.formatter ? c.formatter(row) : fmtCell(row, String(c.prop));
+          return `<td${c.mono ? ' class="num"' : ''}>${v}</td>`;
+        })
+        .join('')}</tr>`
+  ).join('\n');
+  const headHtml = cols.map((c) => `<th>${c.label}</th>`).join('');
+
+  const echartsJs = await echartsSource();
+  const echartsTag = echartsJs
+    ? `<script>${echartsJs}<\/script>`
+    : `<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"><\/script>`;
+
+  // 与页面同一份 option 构建器 —— 导出的图与页面看到的完全一致
+  const options = [chartWhole.value, chartWater.value, chartLines.value].filter(Boolean);
+  const titles = ['全厂用电 · 产量 · 电单耗', '水利用率与水 / 汽单耗', '各线电单耗'];
+
+  const html = `<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>能源${GRAN_LABEL[granularity.value]} ${r.from} ~ ${r.to}</title>
+<style>
+  body { font-family: "PingFang SC","Microsoft YaHei",sans-serif; margin: 24px; color: #1d2129; background: #f7f9fb; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .meta { color: #86909c; font-size: 12px; margin-bottom: 16px; }
+  .card { background: #fff; border-radius: 8px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.06); }
+  .card h3 { font-size: 15px; margin: 0 0 12px; }
+  .chart { width: 100%; height: 360px; }
+  .table-wrap { overflow: auto; max-height: 70vh; }
+  table { border-collapse: collapse; font-size: 12px; white-space: nowrap; }
+  th, td { border: 1px solid #eaedf1; padding: 6px 10px; text-align: right; }
+  th { background: #f2f5f9; position: sticky; top: 0; }
+  th:first-child, td:first-child { text-align: left; position: sticky; left: 0; background: #f7f9fb; }
+  td.num { font-family: Consolas, Menlo, monospace; }
+  tr:hover td { background: #f2f7ff; }
+  .note { color: #86909c; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>能源${GRAN_LABEL[granularity.value]}（${r.from} ~ ${r.to}）</h1>
+<div class="meta">${r.note ?? ''}<br>导出时间：${new Date().toLocaleString('zh-CN')}</div>
+${options.map((_opt, i) => `
+<div class="card"><h3>${titles[i] ?? ''}</h3><div class="chart" id="chart-${i}"></div></div>`).join('\n')}
+<div class="card"><h3>数据明细</h3><div class="table-wrap"><table>
+<thead><tr>${headHtml}</tr></thead>
+<tbody>
+${rowsHtml}
+</tbody>
+</table></div></div>
+${echartsTag}
+<script>
+const OPTIONS = ${JSON.stringify(options)};
+document.querySelectorAll('.chart').forEach((el, i) => {
+  if (!OPTIONS[i]) return;
+  const chart = echarts.init(el);
+  chart.setOption(OPTIONS[i]);
+  window.addEventListener('resize', () => chart.resize());
+});
+<\/script>
+</body>
+</html>`;
+
+  downloadText(html, `能源${GRAN_LABEL[granularity.value]}_${r.from}_${r.to}.html`);
+  ElMessage.success('已导出 HTML 可视化报告（可直接浏览器打开，离线可看）');
+}
+
+const tableFetch = async () => ({
+  list: tableData.value,
+  total: tableData.value.length,
+  page: 1,
+  pageSize: tableData.value.length || 1
+});
 </script>
 
 <template>
   <div>
     <PageHeader>
       <template #actions>
+        <el-button type="primary" plain @click="exportHtml">
+          <el-icon><DataAnalysis /></el-icon>&nbsp;导出 HTML 报告
+        </el-button>
         <el-button type="primary" plain @click="exportCsv">
           <el-icon><Download /></el-icon>&nbsp;导出 CSV
         </el-button>
@@ -164,7 +335,13 @@ function exportCsv() {
 
     <el-card shadow="never" class="mb-16">
       <div class="query-row">
-        <span class="label">生产日范围</span>
+        <span class="label">报表类型</span>
+        <el-radio-group v-model="granularity" @change="load">
+          <el-radio-button value="day">日报（按生产日）</el-radio-button>
+          <el-radio-button value="month">月报</el-radio-button>
+          <el-radio-button value="year">年报</el-radio-button>
+        </el-radio-group>
+        <span class="label">日期范围</span>
         <el-date-picker
           v-model="range"
           type="daterange"
@@ -180,11 +357,28 @@ function exportCsv() {
       </div>
     </el-card>
 
+    <template v-if="hasChart">
+      <div class="chart-grid">
+        <el-card shadow="never" class="chart-card">
+          <template #header><span>全厂用电 · 产量 · 电单耗</span></template>
+          <ChartPanel title="" :option="chartWhole" :height="300" />
+        </el-card>
+        <el-card shadow="never" class="chart-card">
+          <template #header><span>水利用率与水 / 汽单耗</span></template>
+          <ChartPanel title="" :option="chartWater" :height="300" />
+        </el-card>
+        <el-card shadow="never" class="chart-card chart-card--wide">
+          <template #header><span>各线电单耗</span></template>
+          <ChartPanel title="" :option="chartLines" :height="300" />
+        </el-card>
+      </div>
+    </template>
+
     <el-card shadow="never">
       <TablePage
         :columns="columns"
-        :fetch="async () => ({ list: tableData, total: tableData.length, page: 1, pageSize: tableData.length || 1 })"
-        :extra-query="{ from: range[0], to: range[1], buckets: tableData.length }"
+        :fetch="tableFetch"
+        :extra-query="{ from: range[0], to: range[1], granularity, buckets: tableData.length }"
         :page-size="100"
       >
         <template #col-quality="{ row }">
@@ -205,4 +399,11 @@ function exportCsv() {
 .query-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .label { font-size: 13px; color: var(--el-text-color-regular); }
 .hint { font-size: 12px; color: var(--el-text-color-secondary); }
+.chart-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+  margin-bottom: 16px;
+}
+.chart-card--wide { grid-column: 1 / -1; }
 </style>

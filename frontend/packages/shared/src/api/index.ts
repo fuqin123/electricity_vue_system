@@ -698,7 +698,7 @@ export const adminApi = {
    * + 辅机小计 + 全厂总用电/水/汽/产量与电/水/汽单耗。from/to 为生产日开始日期。
    */
   async getDailyEnergyReport(
-    query: { from: string; to: string }
+    query: { from: string; to: string; granularity?: 'day' | 'month' | 'year' }
   ): Promise<DailyEnergyReport> {
     return request<DailyEnergyReport>('/api/admin/report/daily-energy', {
       params: query as Record<string, string>
@@ -1673,6 +1673,8 @@ export interface FeishuAlertLogRow {
   energy: 'electric' | 'water' | 'steam';
   lineCode: string;
   scopeKey: string;
+  /** 发送说明（无产量超阈值 / 单耗超标明细） */
+  note: string;
   date: string;
   hour: number;
   usage: number | null;
