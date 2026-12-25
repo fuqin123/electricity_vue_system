@@ -2344,6 +2344,13 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
             aux_all = float(ice_kwh or 0) + float(air_kwh or 0)
         water_t = _num(ws.water_t)
         cost_t = _cost_water_in(p_start, p_end)
+        # 水单耗与水计量页同口径（v1.8.8）：(总用水 − 成本水) × 1000 ÷ 标箱；
+        # 成本水缺失该行如实 None（不拿总用水量硬算 —— 现场反馈两处不匹配）
+        net_water_t = (
+            float(ws.water_t) - cost_t
+            if ws.water_t is not None and cost_t is not None
+            else None
+        )
         days_out.append(
             {
                 "day": key,
@@ -2370,8 +2377,10 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
                 "totalOutput": _num(ws.output),
                 "totalUnitKwh": _div(ws.kwh, ws.output),
                 "waterUnitKg": (
-                    round(float(ws.water_t) * 1000 / float(ws.output), 3)
-                    if ws.water_t is not None and ws.output is not None and float(ws.output) > 0
+                    round(net_water_t * 1000 / float(ws.output), 3)
+                    if net_water_t is not None
+                    and ws.output is not None
+                    and float(ws.output) > 0
                     else None
                 ),
                 "steamUnitKg": (
@@ -2404,7 +2413,8 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
             "days": days_out,
             "note": "生产日 06:00—次日 06:00；单耗口径：电 kWh/标箱、水 / 汽 kg/标箱；"
             "线别电量含该线瓶胚（吹瓶机）电表；辅机分项单耗 = 用量 ÷ 全厂产量，"
-            "瓶胚只计电量不算单耗；水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%；"
+            "瓶胚只计电量不算单耗；水单耗 =（总用水 − 成本水）× 1000 ÷ 标箱（与水计量页同口径）；"
+            "水利用率 = 成本水 × 0.65 ÷ 总用水量 × 100%；"
             "当日为实时数，06:30 结算后与日汇总一致。",
         }
     )

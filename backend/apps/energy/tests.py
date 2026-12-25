@@ -7565,7 +7565,8 @@ class DailyEnergyReportTests(TestCase):
         self.assertEqual(row["steamT"], 12.0)
         self.assertEqual(row["totalOutput"], 180.0)
         self.assertEqual(row["totalUnitKwh"], 2.867, "516 ÷ 180")
-        self.assertEqual(row["waterUnitKg"], 133.333, "24t×1000 ÷ 180标箱")
+        # 水单耗：本用例未造成本水行 → 如实 None（与水计量页同口径，不拿总用水硬算）
+        self.assertIsNone(row["waterUnitKg"], "成本水缺失 → 水单耗 --")
         self.assertEqual(row["steamUnitKg"], 66.667, "12t×1000 ÷ 180标箱")
 
     def test_日报辅机分项标准对比值随配置下发(self):
@@ -7661,12 +7662,15 @@ class DailyEnergyReportTests(TestCase):
         self.assertEqual(row["waterT"], 24.0)
         self.assertEqual(row["costWaterT"], 6.0)
         self.assertEqual(row["waterUtilization"], 16.25, "6×0.65÷24×100")
-        # 日粒度同样带水利用率
+        # 水单耗与水计量页同口径：(总用水 − 成本水) × 1000 ÷ 标箱 = (24−6)×1000÷120
+        self.assertEqual(row["waterUnitKg"], 150.0)
+        # 日粒度同样带水利用率与同口径水单耗
         res2 = Client().get(
             "/api/admin/report/daily-energy",
             {"from": self.DAY.isoformat(), "to": self.DAY.isoformat()},
         )
         self.assertEqual(res2.json()["days"][0]["waterUtilization"], 16.25)
+        self.assertEqual(res2.json()["days"][0]["waterUnitKg"], 150.0)
 
     def test_日报参数校验(self):
         c = Client()

@@ -227,13 +227,25 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
     });
   }
 
-  // 水 / 汽单独呈现：水单耗 + 水利用率 + 汽单耗
+  // 水耗单独呈现：水利用率、水用量（曲线）、产量（柱）、水单耗
+  // （水单耗 =（总用水 − 成本水）× 1000 ÷ 标箱，与水计量页同口径）
   sections.push({
-    title: '水 / 汽单耗与水利用率',
+    title: '水耗相关信息曲线图',
     option: energyUsageOption(labels, [
       { key: 'util', name: '水利用率', unit: '%', color: '#1664ff', data: r.days.map((d) => d.waterUtilization ?? null) },
-      { key: 'water', name: '水单耗', unit: 'kg/标箱', color: '#387bff', data: r.days.map((d) => d.waterUnitKg) },
-      { key: 'steam', name: '汽单耗', unit: 'kg/标箱', color: '#bd7e00', data: r.days.map((d) => d.steamUnitKg) }
+      { key: 'usage', name: '水用量', unit: 't', color: '#387bff', data: r.days.map((d) => d.waterT) },
+      { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
+      { key: 'unit', name: '水单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.waterUnitKg) }
+    ])
+  });
+
+  // 汽耗单独呈现：汽用量（曲线）、汽单耗（曲线）、产量（柱）
+  sections.push({
+    title: '汽耗相关信息曲线图',
+    option: energyUsageOption(labels, [
+      { key: 'usage', name: '汽用量', unit: 't', color: '#bd7e00', data: r.days.map((d) => d.steamT) },
+      { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
+      { key: 'unit', name: '汽单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.steamUnitKg) }
     ])
   });
 
