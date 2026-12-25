@@ -181,15 +181,22 @@ interface ExportSection {
  * 数据 max 在前端已知，直接算好数值下发。
  */
 function withNumericAxisMax(option: ReturnType<typeof energyUsageOption>): ReturnType<typeof energyUsageOption> {
-  const series = (option?.series ?? []) as { yAxisIndex?: number; standard?: number | null; data?: (number | null)[] }[];
+  // ⚠ energyUsageOption 的**输出序列不携带 standard 属性**——标准只以 markLine
+  //   的形式存在（data[0].yAxis）。从 markLine 读回标准值，再把函数 max 换成数值。
+  const series = (option?.series ?? []) as {
+    yAxisIndex?: number;
+    data?: (number | null)[];
+    markLine?: { data?: { yAxis?: number }[] };
+  }[];
   for (const s of series) {
-    if (s.standard === null || s.standard === undefined) continue;
+    const std = s.markLine?.data?.[0]?.yAxis;
+    if (std === null || std === undefined) continue;
     const vals = (s.data ?? []).filter((v): v is number => typeof v === 'number');
     const dataMax = vals.length ? Math.max(...vals) : 0;
     const yAxis = (option.yAxis as { max?: number | ((v: { max: number }) => number) }[] | undefined)?.[
       s.yAxisIndex ?? 0
     ];
-    if (yAxis) yAxis.max = Math.max(dataMax, s.standard * 1.15);
+    if (yAxis) yAxis.max = Math.max(dataMax, std * 1.15);
   }
   return option;
 }
