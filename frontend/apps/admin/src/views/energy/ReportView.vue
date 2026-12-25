@@ -287,25 +287,20 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
 
 /* ════════ HTML 可视化导出（自包含：内嵌 echarts 运行时）════════ */
 /**
- * 取 echarts 运行时源码内嵌进导出的 HTML（自包含、离线可看）。
+ * 取 echarts ESM 构建源码内嵌进导出的 HTML（自包含、离线可看）。
  *
- * ⚠ echarts 是**动态 import 的代码分块**，不出现在 `<script src>` 标签里——
- *   上一版在这里找 DOM script 标签，永远找不到，导出文件退回 CDN 引用；
- *   现场无外网打开时图表整页空白（生产实测 2026-12-25）。现在从
- *   resource timing 里找已加载的 echarts chunk 地址去 fetch；失败再动态
- *   `?raw` 导入（vite 会把 echarts 源码打成独立 chunk，按需加载）。
+ * ⚠ 三次踩坑（生产实测 2026-12-25）：
+ *   ① echarts 是动态 import 的代码分块，不出现在 `<script src>` 标签里，按 DOM
+ *      标签找源码永远找不到 → 退回 CDN，现场无外网打开整页图表空白；
+ *   ② resource timing 取到的 chunk 是 vite 打包产物，export 面不确定，不能用；
+ *   ③ `?raw` 导入 `echarts/dist/echarts.min.js` 实际拿到的是 **ESM 构建**
+ *      （尾部含 `export{...}`）——放进普通 `<script>` 是语法错误，整段脚本失效，
+ *      表现为「打开数据空白，没有任何显示」。
+ * 方案：ESM 源码放进 **`<script type="module">`**（其中 export 合法），在
+ * module 尾部把 `init` 挂到 `window.__echarts`，初始化代码读该全局；
+ * `?raw` 失败才退回 CDN 的 UMD 构建（挂 `window.echarts`）。
  */
 async function echartsSource(): Promise<string> {
-  const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
-  const hit = entries.map((e) => e.name).find((u) => u.includes('echarts') && u.endsWith('.js'));
-  if (hit) {
-    try {
-      const res = await fetch(hit);
-      if (res.ok) return await res.text();
-    } catch {
-      /* 落到 ?raw 动态导入 */
-    }
-  }
   try {
     const mod = (await import('echarts/dist/echarts.min.js?raw')) as { default: string };
     if (mod?.default) return mod.default;
@@ -343,11 +338,28 @@ async function exportHtml() {
   const headHtml = cols.map((c) => `<th>${c.label}</th>`).join('');
 
   const echartsJs = await echartsSource();
-  const echartsTag = echartsJs
-    ? `<script>${echartsJs}<\/script>`
-    : `<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"><\/script>`;
-
   const sections = buildExportSections(r);
+  const optionsJson = JSON.stringify(sections.map((sec) => sec.option));
+  // 初始化代码：ESM 内嵌时 init 挂在 window.__echarts；CDN UMD 时挂在 window.echarts
+  const initSnippet = `
+document.querySelectorAll('.chart').forEach((el, i) => {
+  const ec = window.__echarts || window.echarts;
+  if (!ec) return;
+  const chart = ec.init(el);
+  chart.setOption(OPTIONS[i]);
+  window.addEventListener('resize', () => chart.resize());
+});`;
+
+  const echartsTag = echartsJs
+    ? `<script>const OPTIONS = ${optionsJson};<\/script>
+<script type="module">
+${echartsJs}
+window.__echarts = typeof init !== 'undefined' ? { init } : undefined;
+${initSnippet}
+<\/script>`
+    : `<script>const OPTIONS = ${optionsJson};<\/script>
+<script src="https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js"><\/script>
+<script>${initSnippet}<\/script>`;
 
   const html = `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -383,15 +395,6 @@ ${rowsHtml}
 </tbody>
 </table></div></div>
 ${echartsTag}
-<script>
-const OPTIONS = ${JSON.stringify(sections.map((sec) => sec.option))};
-document.querySelectorAll('.chart').forEach((el, i) => {
-  if (!OPTIONS[i]) return;
-  const chart = echarts.init(el);
-  chart.setOption(OPTIONS[i]);
-  window.addEventListener('resize', () => chart.resize());
-});
-<\/script>
 </body>
 </html>`;
 
