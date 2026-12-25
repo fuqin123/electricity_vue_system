@@ -822,11 +822,15 @@ export interface EnergyUsageSeries {
 export function energyUsageOption(
   labels: string[],
   series: EnergyUsageSeries[],
-  opts: { labelInterval?: number | "auto" } = {},
+  opts: { labelInterval?: number | "auto"; keepEmpty?: boolean } = {},
 ): EChartsOption {
-  const shown = series.filter((s) =>
-    s.data.some((v) => v !== null && v !== undefined),
-  );
+  // keepEmpty：保留全空序列（HTML 报告导出用）—— 某段时间停产时单耗全为 null，
+  // 被过滤掉会把标准虚线一起删掉；界面看数时仍过滤，避免整片空图例。
+  const shown = opts.keepEmpty
+    ? series
+    : series.filter((s) =>
+        s.data.some((v) => v !== null && v !== undefined),
+      );
   // ⚠ 带标准线的轴必须把 max 抬到盖过标准值（留 15% 余量）：现场实际单耗
   //   可能远低于标准（如实际 ~0.15、标准 0.52），轴按数据自适应到 0—0.35 时
   //   markLine 会画在网格外，看起来就是「没有虚线」（生产实测 2026-12-22）。

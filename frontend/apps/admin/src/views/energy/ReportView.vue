@@ -212,7 +212,7 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
       usageSeries('全厂', r.days.map((d) => d.totalKwh)),
       outputSeries(r.days.map((d) => d.totalOutput)),
       unitSeries('全厂电', r.days.map((d) => d.totalUnitKwh), r.workshopStandard)
-    ])
+    ], { keepEmpty: true })
   });
 
   // 各产线：一线相关信息曲线图 …… 用电曲线 + 产量柱 + 电单耗线（该线标准虚线）
@@ -223,7 +223,7 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
         usageSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.kwh ?? null)),
         outputSeries(r.days.map((d) => d.lines[ln.code]?.output ?? null)),
         unitSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null), ln.standard)
-      ])
+      ], { keepEmpty: true })
     });
   }
 
@@ -236,7 +236,7 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
       { key: 'usage', name: '水用量', unit: 't', color: '#387bff', data: r.days.map((d) => d.waterT) },
       { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
       { key: 'unit', name: '水单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.waterUnitKg) }
-    ])
+    ], { keepEmpty: true })
   });
 
   // 汽耗单独呈现：汽用量（曲线）、汽单耗（曲线）、产量（柱）
@@ -246,7 +246,7 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
       { key: 'usage', name: '汽用量', unit: 't', color: '#bd7e00', data: r.days.map((d) => d.steamT) },
       { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
       { key: 'unit', name: '汽单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.steamUnitKg) }
-    ])
+    ], { keepEmpty: true })
   });
 
   // 辅机各分项：瓶胚（只计电量，无单耗）；冰水 / 高低压 / 整体（用电曲线 + 单耗线带标准虚线）
@@ -265,7 +265,9 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
   ];
   for (const def of auxDefs) {
     const series: Parameters<typeof energyUsageOption>[1] = [
-      usageSeries(def.kwhLabel, r.days.map((d) => d.aux?.[def.kwhKey] ?? null))
+      usageSeries(def.kwhLabel, r.days.map((d) => d.aux?.[def.kwhKey] ?? null)),
+      // 辅机单耗的分母是全厂产量 —— 把产量柱一并给出（现场反馈：辅机产量丢失）
+      outputSeries(r.days.map((d) => d.totalOutput))
     ];
     const unitKey = def.unitKey;
     if (unitKey) {
@@ -284,18 +286,31 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
 }
 
 /* ════════ HTML 可视化导出（自包含：内嵌 echarts 运行时）════════ */
-/** 从当前页面已加载的 script 里找到 echarts 运行时并取源码；拿不到用 CDN 兜底 */
+/**
+ * 取 echarts 运行时源码内嵌进导出的 HTML（自包含、离线可看）。
+ *
+ * ⚠ echarts 是**动态 import 的代码分块**，不出现在 `<script src>` 标签里——
+ *   上一版在这里找 DOM script 标签，永远找不到，导出文件退回 CDN 引用；
+ *   现场无外网打开时图表整页空白（生产实测 2026-12-25）。现在从
+ *   resource timing 里找已加载的 echarts chunk 地址去 fetch；失败再动态
+ *   `?raw` 导入（vite 会把 echarts 源码打成独立 chunk，按需加载）。
+ */
 async function echartsSource(): Promise<string> {
-  const el = Array.from(document.querySelectorAll('script[src]')).find((s) =>
-    (s as HTMLScriptElement).src.includes('echarts')
-  ) as HTMLScriptElement | undefined;
-  if (el) {
+  const entries = performance.getEntriesByType('resource') as PerformanceResourceTiming[];
+  const hit = entries.map((e) => e.name).find((u) => u.includes('echarts') && u.endsWith('.js'));
+  if (hit) {
     try {
-      const res = await fetch(el.src);
+      const res = await fetch(hit);
       if (res.ok) return await res.text();
     } catch {
-      /* 网络/权限问题 → CDN 兜底 */
+      /* 落到 ?raw 动态导入 */
     }
+  }
+  try {
+    const mod = (await import('echarts/dist/echarts.min.js?raw')) as { default: string };
+    if (mod?.default) return mod.default;
+  } catch {
+    /* CDN 兜底 */
   }
   return '';
 }
