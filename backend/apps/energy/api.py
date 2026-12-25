@@ -2410,6 +2410,9 @@ def admin_report_daily(request: HttpRequest) -> JsonResponse:
             "workshopStandard": STD.workshop_standard(EnergyType.ELECTRIC),
             # 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --）
             "auxStandards": aux_standards,
+            # 车间水 / 汽标准（kg/标箱）—— 报表 HTML 导出里水单耗 / 汽单耗的标准虚线
+            "waterStandard": STD.workshop_standard(EnergyType.WATER),
+            "steamStandard": STD.workshop_standard(EnergyType.STEAM),
             "days": days_out,
             "note": "生产日 06:00—次日 06:00；单耗口径：电 kWh/标箱、水 / 汽 kg/标箱；"
             "线别电量含该线瓶胚（吹瓶机）电表；辅机分项单耗 = 用量 ÷ 全厂产量，"

@@ -611,6 +611,10 @@ export interface DailyEnergyReport {
   lines: { code: string; name: string; /** 该线标准单耗（kWh/标箱，按当前产品容量）；null = 未标定 */ standard: number | null }[];
   /** 车间整体标准单耗（kWh/标箱，全厂概览节虚线用）；null = 未标定 */
   workshopStandard?: number | null;
+  /** 车间水标准（kg/标箱，水单耗虚线用） */
+  waterStandard?: number | null;
+  /** 车间汽标准（kg/标箱，汽单耗虚线用） */
+  steamStandard?: number | null;
   /** 辅机分项的标准单耗（kWh/标箱，配置页维护；null = 未标定显示 --） */
   auxStandards: { ice: number | null; air: number | null; auxAll: number | null };
   days: DailyEnergyReportRow[];

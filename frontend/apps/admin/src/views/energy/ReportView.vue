@@ -172,6 +172,28 @@ interface ExportSection {
   option: ReturnType<typeof energyUsageOption>;
 }
 
+/**
+ * 把 option 里函数形式的 yAxis.max（轴抬升）替换成**数值**。
+ *
+ * ⚠ 导出 HTML 用 JSON.stringify 序列化配置 —— 函数会被静默丢弃，导出文件里
+ *   轴没有抬升，标准值高于数据 max 时标准虚线被裁剪「消失」（全厂 0.560 /
+ *   四线 0.060 / 冰水 0.055 均因此不可见；高低压 0.147 恰好被钳在顶边才看似存在）。
+ * 数据 max 在前端已知，直接算好数值下发。
+ */
+function withNumericAxisMax(option: ReturnType<typeof energyUsageOption>): ReturnType<typeof energyUsageOption> {
+  const series = (option?.series ?? []) as { yAxisIndex?: number; standard?: number | null; data?: (number | null)[] }[];
+  for (const s of series) {
+    if (s.standard === null || s.standard === undefined) continue;
+    const vals = (s.data ?? []).filter((v): v is number => typeof v === 'number');
+    const dataMax = vals.length ? Math.max(...vals) : 0;
+    const yAxis = (option.yAxis as { max?: number | ((v: { max: number }) => number) }[] | undefined)?.[
+      s.yAxisIndex ?? 0
+    ];
+    if (yAxis) yAxis.max = Math.max(dataMax, s.standard * 1.15);
+  }
+  return option;
+}
+
 function buildExportSections(r: DailyEnergyReport): ExportSection[] {
   const labels = r.days.map((d) => d.day);
   const sections: ExportSection[] = [];
@@ -208,22 +230,22 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
   // 全厂概览：只有用电概括 —— 用电曲线 + 产量柱 + 电单耗线（车间标准虚线）
   sections.push({
     title: '全厂用电概览',
-    option: energyUsageOption(labels, [
+    option: withNumericAxisMax(energyUsageOption(labels, [
       usageSeries('全厂', r.days.map((d) => d.totalKwh)),
       outputSeries(r.days.map((d) => d.totalOutput)),
       unitSeries('全厂电', r.days.map((d) => d.totalUnitKwh), r.workshopStandard)
-    ], { keepEmpty: true })
+    ], { keepEmpty: true }))
   });
 
   // 各产线：一线相关信息曲线图 …… 用电曲线 + 产量柱 + 电单耗线（该线标准虚线）
   for (const ln of r.lines) {
     sections.push({
       title: `${ln.name}相关信息曲线图`,
-      option: energyUsageOption(labels, [
+      option: withNumericAxisMax(energyUsageOption(labels, [
         usageSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.kwh ?? null)),
         outputSeries(r.days.map((d) => d.lines[ln.code]?.output ?? null)),
         unitSeries(ln.name, r.days.map((d) => d.lines[ln.code]?.unitKwh ?? null), ln.standard)
-      ], { keepEmpty: true })
+      ], { keepEmpty: true }))
     });
   }
 
@@ -231,22 +253,22 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
   // （水单耗 =（总用水 − 成本水）× 1000 ÷ 标箱，与水计量页同口径）
   sections.push({
     title: '水耗相关信息曲线图',
-    option: energyUsageOption(labels, [
+    option: withNumericAxisMax(energyUsageOption(labels, [
       { key: 'util', name: '水利用率', unit: '%', color: '#1664ff', data: r.days.map((d) => d.waterUtilization ?? null) },
       { key: 'usage', name: '水用量', unit: 't', color: '#387bff', data: r.days.map((d) => d.waterT) },
       { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
-      { key: 'unit', name: '水单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.waterUnitKg) }
-    ], { keepEmpty: true })
+      { key: 'unit', name: '水单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.waterUnitKg), standard: r.waterStandard ?? null }
+    ], { keepEmpty: true }))
   });
 
   // 汽耗单独呈现：汽用量（曲线）、汽单耗（曲线）、产量（柱）
   sections.push({
     title: '汽耗相关信息曲线图',
-    option: energyUsageOption(labels, [
+    option: withNumericAxisMax(energyUsageOption(labels, [
       { key: 'usage', name: '汽用量', unit: 't', color: '#bd7e00', data: r.days.map((d) => d.steamT) },
       { key: 'output', name: '产量', unit: '标箱', color: outColor, data: r.days.map((d) => d.totalOutput), type: 'bar' },
-      { key: 'unit', name: '汽单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.steamUnitKg) }
-    ], { keepEmpty: true })
+      { key: 'unit', name: '汽单耗', unit: 'kg/标箱', color: unitColor, data: r.days.map((d) => d.steamUnitKg), standard: r.steamStandard ?? null }
+    ], { keepEmpty: true }))
   });
 
   // 辅机各分项：瓶胚（只计电量，无单耗）；冰水 / 高低压 / 整体（用电曲线 + 单耗线带标准虚线）
@@ -280,7 +302,7 @@ function buildExportSections(r: DailyEnergyReport): ExportSection[] {
         standard: def.std ?? null
       });
     }
-    sections.push({ title: def.title, option: energyUsageOption(labels, series) });
+    sections.push({ title: def.title, option: withNumericAxisMax(energyUsageOption(labels, series)) });
   }
   return sections;
 }
